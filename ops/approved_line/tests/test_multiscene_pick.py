@@ -288,6 +288,30 @@ def test_library_portraits_catch_two_ids_for_the_same_visible_partner(tmp_path):
     assert looks['casts']==[dict(a='C1',b='C3')]
 
 
+def test_cast_choices_always_include_a_verified_plan_with_unprovable_roles_unbound(tmp_path):
+    import hashlib,json
+    from PIL import Image
+    area=tmp_path/'library'; (area/'observations').mkdir(parents=True)
+    photo=tmp_path/'p.jpg';Image.new('RGB',(10,10),'white').save(photo)
+    digest=hashlib.sha256(photo.read_bytes()).hexdigest()
+    ids={'lid1':'C1','lid2':'C2'}
+    observed=dict(window={'entity_exemplars':[dict(entity_id=e,path=str(photo),sha256=digest) for e in ids]})
+    (area/'observations'/(hashlib.sha256(b'w').hexdigest()+'.json')).write_text(json.dumps(observed))
+    data=dict(folder=str(area/'scene_pick'),scenes={'one':{'characters':['C1','C2']}},
+              characters={c:dict(entity_id=e,appearance='look') for e,c in ids.items()})
+    ref=dict(scene_id='x',roles=['a','b'],turns=[dict(role='a',addressee_roles=['b'])])
+    # The only timed moment is C1 alone: no bound pair can prove that a talks to b.
+    windows={'one':[dict(window='w',actors=['C1','C2'],moments=[dict(at=[0,2],actors=['C1'],actor='C1',recipient=None)])]}
+    seen={}
+    def call(name,prompt,valid,path,*,image):
+        seen['choices']=json.loads(prompt.split('\n',1)[1])['choices']
+        return valid(dict(lookalikes=[],casts=[1]))
+    b=SimpleNamespace(root=tmp_path,d=SimpleNamespace(call=call))
+    looks=multiscene_pick.visual_cast_options(b,data,[ref],{'x':['one']},windows)
+    assert dict(a=None,b=None) in seen['choices'].values()
+    assert looks['casts'] and all(multiscene_pick.supports_performance(windows['one'],ref,c) for c in looks['casts'])
+
+
 def test_pair_must_act_in_the_story_seconds_and_not_just_appear_on_a_title_card():
     roles=[dict(role_id=r,entity_id=r,identity_confirmed=True) for r in 'abc']
     observed=dict(roles=roles,story_segments=[

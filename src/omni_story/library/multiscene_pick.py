@@ -118,30 +118,37 @@ def visual_cast_options(browser, data, refs, options, windows):
     memberships={sid:sorted({code for w in rows for code in w['actors']}) for sid,rows in windows.items()}
     # Enumerate only assignments that have timed visual evidence in every reference unit.
     # Join progressively through each scene to avoid building a Cartesian product of the cast.
+    # A role may stay unbound (None) for the whole plan: it is then checked later on the picked
+    # picture instead of on catalog records (02 雪山救狐狸 11-28: 6 roles over 17 units had no
+    # fully bound plan, the model was asked to invent one and every reply failed). The all-None
+    # plan supports every unit, so there is always at least one program-verified choice.
     from itertools import permutations
+    from math import perm
     partial=[({},0)]
     for ref in refs:
-        from math import perm
-        if sum(perm(len(memberships[sid]),len(ref['roles'])) for sid in options[ref['scene_id']])>25000:
-            partial=[]
-            break
+        k=len(ref['roles'])
         counts={}
         for sid in options[ref['scene_id']]:
             ws=windows[sid]
-            for assignment in permutations(memberships[sid],len(ref['roles'])):
+            pool_ids=memberships[sid]+[None]*k
+            if perm(len(pool_ids),k)>25000:
+                continue
+            for assignment in set(permutations(pool_ids,k)):
                 trial=dict(zip(ref['roles'],assignment))
                 if supports_performance(ws,ref,trial):counts[assignment]=counts.get(assignment,0)+1
+        counts.setdefault((None,)*k,1)
         next_plans={}
         for proposal,score in partial:
             for assignment,n in counts.items():
                 trial=dict(zip(ref['roles'],assignment))
                 if any(r in proposal and proposal[r]!=a for r,a in trial.items()):continue
                 combined={**proposal,**trial}
-                if len(set(combined.values()))!=len(combined):continue
-                key=tuple(sorted(combined.items()))
+                bound=[a for a in combined.values() if a is not None]
+                if len(set(bound))!=len(bound):continue
+                key=tuple(sorted(combined.items(),key=lambda kv:kv[0]))
                 next_plans[key]=max(next_plans.get(key,0),score+n)
-        partial=[(dict(k),score) for k,score in sorted(next_plans.items(),key=lambda kv:(-kv[1],kv[0]))[:150]]
-        if not partial:break
+        bound_count=lambda kv:sum(1 for _,a in kv[0] if a is not None)
+        partial=[(dict(k),score) for k,score in sorted(next_plans.items(),key=lambda kv:(-bound_count(kv),-kv[1],str(kv[0])))[:150]]
     # Include alternatives with different common performers, not just the highest-frequency actor.
     preferred=[cast for cast,_ in partial]
     def valid(v):
@@ -166,10 +173,15 @@ def visual_cast_options(browser, data, refs, options, windows):
                 errors.append('角色只填图上的演员编号或null，当前为 '+str(ids));continue
             if any(len(set(g)&set(ids))>1 for g in aliases):
                 errors.append('同一方案的演员外观无法区分 '+str(ids));continue
-            missing=[ref['scene_id'] for ref in refs if not any(
+            missing=[ref for ref in refs if not any(
                 supports_performance(windows[sid],ref,plan) for sid in options[ref['scene_id']])]
             if missing:
-                errors.append('候选登记演员不足 '+str(missing)+' '+str(ids));continue
+                need=[dict(unit=ref['scene_id'],roles={r:plan.get(r) for r in ref['roles']},
+                           talks=[[t['role'],o] for t in ref.get('turns',[]) for o in t.get('addressee_roles',[])
+                                  if t.get('on_screen') is not False])[:4] for ref in missing[:6]]
+                errors.append('这些段落的候选里没有带时间的记录证明所填演员同场且按talks方向交流：'
+                              +json.dumps(need,ensure_ascii=False)+'。换能证明的演员，或把证明不了的角色填null（之后按实际选段看片）')
+                continue
             if plan not in valid_plans:valid_plans.append(plan)
         if not valid_plans:raise ValueError('；'.join(errors)+'。可用演员编号 '+str(codes))
         v['casts']=valid_plans
@@ -187,7 +199,8 @@ def visual_cast_options(browser, data, refs, options, windows):
     valid.revalidated_protocol_repair=True
     if preferred:
         prompt=('只返回JSON。看所有登记人物的实际照片，找出普通观众分不清的相似编号lookalikes。'
-                '从给定候选分配中选1至3个方案序号填casts。每个方案已由程序验过有实际时间段内的人物交流记录。'
+                '从给定候选分配中选1至3个方案序号填casts。每个方案已由程序验过有实际时间段内的人物交流记录；'
+                '值为null的角色暂不绑定演员，之后按实际选中的画面核验，优先选绑定角色多且外观清楚的方案。'
                 '不同参考角色选视觉差别清晰的演员，跨场同一角色固定。候选人物是改编演员，参考名字和外观无需模仿。'
                 '有的登记图其实是同一人的正面、侧面、远近变化，或被错误描述为戴不同头饰；把这些放在同一相似组。'
                 '返回 {"lookalikes":[["编号","编号"]],"casts":[方案序号]}。只填编号和序号。\n'
