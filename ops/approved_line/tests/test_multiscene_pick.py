@@ -300,6 +300,9 @@ def test_pair_must_act_in_the_story_seconds_and_not_just_appear_on_a_title_card(
     assert multiscene_pick.supports_performance([window],ref,dict(lead='a',partner='b'))
     assert not multiscene_pick.supports_performance([window],ref,dict(lead='a',partner='c'))
     assert moments[0]['at']==[2,5]
+    group=dict(roles=roles,events=[dict(local_start_s=2,local_end_s=5,role_ids=list('abc'),actor_id='a',recipient_id=['b','c'])])
+    pairs={(m['actor'],m['recipient']) for m in multiscene_pick.observed_moments(group,{r:r for r in 'abc'},0,8)}
+    assert pairs=={('a','b'),('a','c')}
 
 
 def test_insert_reserves_unique_frames_from_an_approved_performance():

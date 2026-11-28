@@ -18,11 +18,17 @@ def observed_moments(observed, codes, lo, hi):
         mid=(a+b)/2
         if any(seg.get('kind') in ('title','credits','transition','ad','graphic') and
                seg['local_start_s']<=mid<seg['local_end_s'] for seg in segments):continue
-        visible=sorted({local[r] for r in event.get('role_ids',[]) if r in local})
-        if visible:
-            moments.append(dict(at=[round(a,3),round(b,3)],actors=visible,
-                actor=local.get(event.get('actor_id')),recipient=local.get(event.get('recipient_id')),
-                action=event.get('observed_fact') or event.get('action','')))
+        visible=sorted({local[r] for r in event.get('role_ids',[]) if isinstance(r,str) and r in local})
+        if not visible:continue
+        # An event may name several actors or recipients (02 雪山救狐狸 11-28: a list crashed the
+        # pick). Each named pair becomes its own directed moment over the same seconds.
+        def named(value):
+            ids=value if isinstance(value,list) else [value]
+            return [local.get(i) for i in ids if isinstance(i,str)] or [None]
+        for actor in named(event.get('actor_id')):
+            for recipient in named(event.get('recipient_id')):
+                moments.append(dict(at=[round(a,3),round(b,3)],actors=visible,actor=actor,recipient=recipient,
+                    action=event.get('observed_fact') or event.get('action','')))
     return moments
 
 
