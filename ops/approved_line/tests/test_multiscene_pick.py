@@ -589,3 +589,34 @@ def test_review_rejection_swaps_in_the_unused_backup_once(tmp_path,monkeypatch):
     assert b['source']=='s3' and b['primary_unusable']=={**b['primary_unusable'],'source':'s2','reason':'review: 黑条挡脸'}
     # a backup already used by grounding is not swapped again
     assert multiscene_pick.backup_rows(None,{},{},[dict(b)],dict(scenes=[dict(reference='b',ok=False)])) is None
+
+
+def test_cut_off_pick_is_asked_once_more_in_compact_form(tmp_path,monkeypatch):
+    from omni_story.library.material_browser import MaterialBrowser
+    from omni_story.library import scene_pick
+    from omni_story.library.state import ProviderOutputCut
+    refs=[dict(scene_id='a',roles=['X'],line_ids=[1]),dict(scene_id='b',roles=['X'],line_ids=[])]
+    data=dict(characters={'C1':{'appearance':'round ears','entity_id':'global'}},scenes={s:dict(record=s,window_ids=[s],characters=['C1'],source_start_s=0,source_end_s=4) for s in ('s1','s2')})
+    stages=[]
+    def call(stage,prompt,valid,*args):
+        if 'page' in stage:return valid(dict(options={'a':['s1'],'b':['s2']}))
+        stages.append(stage)
+        if stage=='material_scene_sequence_rank_1':raise ProviderOutputCut(stage,'glm_9','{"scenes":[{"ref')
+        assert '被截断' in prompt
+        return valid(dict(scenes=[dict(reference=r,source=s,entry='in',exit='out',transition='t',backup=None,
+                                       takes=[dict(window=s,start_s=0,end_s=4)]) for r,s in (('a','s1'),('b','s2'))],cast_hints={'X':'C1'}))
+    browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
+        catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in ('s1','s2')],isolated_page_call=lambda:None,root=tmp_path)
+    browser.d.records={s:[{'observation_id':s}] for s in ('s1','s2')}
+    observed=dict(roles=[dict(role_id='A',entity_id='global',identity_confirmed=True)],
+                  events=[dict(local_start_s=0,local_end_s=4,role_ids=['A'],actor_id='A')])
+    browser.d.route.store=SimpleNamespace(get=lambda _:dict(window=dict(source_start_s=0,source_end_s=4,observation=observed)))
+    monkeypatch.setattr(scene_pick,'load',lambda root:data)
+    monkeypatch.setattr(multiscene_pick,'ground',lambda browser,scene:dict(window_ids=scene['window_ids'],usable_segments=[
+        dict(window_id=scene['window_ids'][0],source_sha256='x',source_start_s=0,source_end_s=4)]))
+    monkeypatch.setattr(multiscene_pick,'review_sequence',lambda *a:{})
+    monkeypatch.setattr(multiscene_pick,'compose',lambda rows:dict(scene_sequence=[dict(r) for r in rows]))
+    monkeypatch.setattr(multiscene_pick,'group_units',lambda plan,refs:None)
+    MaterialBrowser.run(browser)
+    assert stages==['material_scene_sequence_rank_1','material_scene_sequence_rank_1_compact']
+    assert (tmp_path/'sequence_rank_output_cut.json').is_file()

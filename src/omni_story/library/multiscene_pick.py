@@ -2,7 +2,7 @@
 import json
 
 from . import scene_pick
-from .state import LibraryStopped, json_sha, write_json
+from .state import LibraryStopped, ProviderOutputCut, json_sha, write_json
 
 
 def observed_moments(observed, codes, lo, hi):
@@ -288,6 +288,8 @@ class PictureMismatch(ValueError):
 
 
 PICK_POLICY='multiscene_pick_once_v1'
+COMPACT_RANK=('\n上一次的回复在输出途中被截断，没有收到。这次只输出上述JSON本身，不要任何解释或表格；'
+              'entry、exit、transition每项不超过30字，选择要求不变。')
 
 
 def ground_with_backup(browser, pool, windows, row):
@@ -557,7 +559,14 @@ def select(browser, data, feedback):
                     and supports_performance(windows[sid],ref,hints)]
                 if spare:raise ValueError(ref['scene_id']+' 还有能演这套cast的候选'+str(spare)+'，backup须从中选一个（没有时才填null）')
         return v
-    choice=browser.d.call('material_scene_sequence_rank_1',prompt,valid)
+    try:
+        choice=browser.d.call('material_scene_sequence_rank_1',prompt,valid)
+    except ProviderOutputCut as cut:
+        # 17 狂飙吃鱼 11-29: the stream ended mid-JSON (reason "unknown") after the reply had to carry
+        # a backup for each of 7 units. Resending the same request is refused and cut alike; one
+        # shorter request (JSON only, terse descriptions) is a different request. Cut again: stop.
+        write_json(browser.root/'sequence_rank_output_cut.json',dict(call_id=cut.call_id,partial=cut.partial[-2000:]))
+        choice=browser.d.call('material_scene_sequence_rank_1_compact',prompt+COMPACT_RANK,valid)
     rows=choice['scenes']
     attempt=[(r['source'],r['takes']) for r in rows]
     try:
