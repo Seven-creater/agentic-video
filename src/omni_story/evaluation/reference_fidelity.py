@@ -88,14 +88,28 @@ def proxy(src, dest, start=None, duration=None):
     return dest
 
 
+MIN_CLIP_S = 2.0
+
+
+def widen(span, duration):
+    a, b = span
+    pad = max(0.0, MIN_CLIP_S - (b - a)) / 2
+    a, b = max(0.0, a - pad), min(duration, b + pad)
+    if b - a < MIN_CLIP_S:
+        a, b = (max(0.0, b - MIN_CLIP_S), b) if a > 0 else (a, min(duration, a + MIN_CLIP_S))
+    return a, b
+
+
 def side_by_side(reference, ref_span, film, film_span, dest):
     """Left: reference moment; right: film moment with the film's own voice. The shorter side
     holds its last frame so both play for the same time."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.is_file():
         return dest
-    (rs, re_), (fs, fe) = ref_span, film_span
-    rd, fd = max(.4, re_ - rs), max(.4, fe - fs)
+    # The judge rejects very short videos (马冬梅 "大爷！" is 0.3 s): widen both moments
+    # symmetrically to at least MIN_CLIP_S of context, kept inside each file.
+    (rs, re_), (fs, fe) = widen(ref_span, probe(reference)['duration']), widen(film_span, probe(film)['duration'])
+    rd, fd = re_ - rs, fe - fs
     total = min(12.0, max(rd, fd))
     graph = (f'[0:v]trim=start={rs:.3f}:duration={min(rd, total):.3f},setpts=PTS-STARTPTS,scale=-2:360,'
              f'tpad=stop_mode=clone:stop_duration={total:.3f},trim=duration={total:.3f}[l];'
