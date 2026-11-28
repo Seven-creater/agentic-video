@@ -101,6 +101,8 @@ def test_browser_picks_once_and_stops_with_the_failed_review(tmp_path,monkeypatc
               for r,s in zip(('a','b'),('s1','s2'))]
         with pytest.raises(ValueError,match='恰好一行'):valid(dict(scenes=rows+rows[1:],cast_hints={'X':'C1'}))
         with pytest.raises(ValueError):valid(dict(scenes=rows,cast_hints={'X':'unknown'}))
+        with pytest.raises(ValueError,match=r"backup须从中选一个"):valid(dict(scenes=rows,cast_hints={'X':'C1'}))
+        rows[1]['backup']=dict(rows[1],source='s3',takes=[dict(window='s3',start_s=0,end_s=4)])
         return valid(dict(scenes=rows,cast_hints={'X':'C1'}))
     browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
         catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in data['scenes']],isolated_page_call=lambda:None,root=tmp_path)
@@ -515,3 +517,40 @@ def test_reference_exchange_rechecks_the_real_line_without_prior_speaker(tmp_pat
     result = review_exchange_speakers(source,rows,dict(leaver='long hair',stayer='short hair'),tmp_path,watch)
     assert list(result) == [4,5]
     assert result[4]['speaker'] == 'stayer' and result[5]['speaker'] is None
+
+
+def test_unusable_pick_after_watching_falls_back_to_the_backup_named_in_the_same_pick(tmp_path,monkeypatch):
+    import json
+    from omni_story.library.material_browser import MaterialBrowser
+    from omni_story.library import scene_pick
+    refs=[dict(scene_id='a',roles=['X'],line_ids=[1]),dict(scene_id='b',roles=['X'],line_ids=[])]
+    data=dict(characters={'C1':{'appearance':'round ears','entity_id':'global'}},scenes={s:dict(record=s,window_ids=[s],characters=['C1'],source_start_s=0,source_end_s=4) for s in ['s1','s2','s3']})
+    ranks=[]
+    def call(stage,prompt,valid,*args):
+        if 'page' in stage:return valid(dict(options={'a':['s1'],'b':['s2','s3']}))
+        ranks.append(stage)
+        assert 'backup' in prompt
+        row=lambda r,s:dict(reference=r,source=s,entry='in '+s,exit='out',transition='t',takes=[dict(window=s,start_s=0,end_s=4)])
+        return valid(dict(scenes=[dict(row('a','s1'),backup=None),dict(row('b','s2'),backup=row('b','s3'))],cast_hints={'X':'C1'}))
+    browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
+        catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in data['scenes']],isolated_page_call=lambda:None,root=tmp_path)
+    browser.d.records={s:[{'observation_id':s}] for s in data['scenes']}
+    observed=dict(roles=[dict(role_id='A',entity_id='global',identity_confirmed=True)],
+                  events=[dict(local_start_s=0,local_end_s=4,role_ids=['A'],actor_id='A')])
+    browser.d.route.store=SimpleNamespace(get=lambda _:dict(window=dict(source_start_s=0,source_end_s=4,observation=observed)))
+    monkeypatch.setattr(scene_pick,'load',lambda root:data)
+    def ground(browser,scene):
+        wid=scene['window_ids'][0]
+        if wid=='s2':raise ValueError('no independently observed footage for s2')   # readable text after masks
+        return dict(window_ids=[wid],usable_segments=[dict(window_id=wid,source_sha256=wid,source_start_s=0,source_end_s=4)])
+    monkeypatch.setattr(multiscene_pick,'ground',ground)
+    reviewed=[]
+    monkeypatch.setattr(multiscene_pick,'review_sequence',lambda browser,rows,*a:reviewed.append([r['source'] for r in rows]) or {})
+    monkeypatch.setattr(multiscene_pick,'compose',lambda rows:dict(scene_sequence=[dict(r) for r in rows]))
+    monkeypatch.setattr(multiscene_pick,'group_units',lambda plan,refs:None)
+    MaterialBrowser.run(browser)
+    assert ranks==['material_scene_sequence_rank_1'] and reviewed==[['s1','s3']]
+    plan=json.loads((tmp_path/'scene_pick.json').read_text())['plan']
+    b=plan['scene_sequence'][1]
+    assert b['source']=='s3' and b['entry']=='in s3'
+    assert b['primary_unusable']['source']=='s2' and 'no independently observed footage' in b['primary_unusable']['reason']

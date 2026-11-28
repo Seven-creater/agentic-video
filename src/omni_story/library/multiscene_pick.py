@@ -290,6 +290,29 @@ class PictureMismatch(ValueError):
 PICK_POLICY='multiscene_pick_once_v1'
 
 
+def ground_with_backup(browser, pool, windows, row):
+    """Ground the picked scene; if watching shows it unusable, ground the backup named in the same pick.
+
+    15 黑虎阿福 11-29: the pick saw catalog text only; both windows of its scene still showed
+    readable text after masking, so no second could stand. Watching every shortlisted window
+    first would cost hours (132 windows); the one pick names a backup instead (user 11-29)."""
+    def one(r):
+        takes=proposed_ranges(r,windows[r['source']])
+        return ground(browser,dict(pool[r['source']],window_ids=list(takes),takes=takes))
+    try:
+        return one(row)
+    except ValueError as exc:
+        backup=row.get('backup')
+        if not backup:raise
+        try:
+            grounded=one(backup)
+        except ValueError as again:
+            raise ValueError(f"{exc}; backup {backup['source']}: {again}") from again
+        primary={k:row[k] for k in ('source','takes','entry','exit','transition')}
+        return dict(grounded,**{k:backup[k] for k in ('source','takes','entry','exit','transition')},
+                    primary_unusable=dict(primary,reason=str(exc)))
+
+
 def stop_pick(browser, kind, problems, detail):
     """Record why the only multi-scene pick failed and stop (user 11-21: a second pick never recovered one)."""
     write_json(browser.root/'scene_pick_failure.json',
@@ -438,12 +461,14 @@ def select(browser, data, feedback):
             'cast_hints填所有故事角色。按外观、窗口文字和moments的时间选具体takes，优先实际有说者和听者的几秒。'
             'scenes每个参考场恰好一行、一个source；同场要用的多个窗口（反应和说话镜头）都写进这一行的takes。回忆可分镜出人，无须多人同框。不同角色不能因为跨场就都留下。编号未知填null，交给画面核验。'
             '返回 {"cast_hints":{"故事角色":"C编号或null"},"scenes":[{"reference":"参考场景ID","source":"素材场景ID","takes":[{"window":"窗口ID","start_s":窗口内秒,"end_s":窗口内秒}],"entry":"开头可见状态",'
-            '"exit":"结尾可见状态","transition":"和上段的衔接，首段写建立关系"}]}。\n'+
+            '"exit":"结尾可见状态","transition":"和上段的衔接，首段写建立关系","backup":{"source":"同段另一个候选素材场景ID","takes":[...],"entry":"...","exit":"...","transition":"..."}}]}。'
+            '每行另给一个backup：本段候选里另一个可用的素材场景，字段同上、同样按上述要求选秒，用同一套cast_hints；主选看片后若画面不可用（如字幕遮不住）就改用它，不会再让你重挑。本段只有一个候选时backup填null。\n'+
             json.dumps(dict(reference=refs,options=options,windows=windows,appearances=scene_pick.appearances(data,shortlisted)),ensure_ascii=False))
+    offered=dict(options)  # the candidates the pick is actually shown per reference scene
     def with_cast_choices(prompt,looks):
         head,body=prompt.split('\n',1)
         payload,end=json.JSONDecoder().raw_decode(body)
-        choices={}
+        choices=offered
         allowed_roles={}
 
         for ref in refs:
@@ -465,6 +490,25 @@ def select(browser, data, feedback):
     looks=browser.sequence_cast_looks=visual_cast_options(browser,data,refs,options,windows)
     if looks:
         prompt=with_cast_choices(prompt,looks)+'\n选其中一个外观可辨方案，在其覆盖的窗口中挑选有互动的秒数。'
+    def check_shape(r,reference,label=''):
+        if r.get('source') not in options[reference] or not all(str(r.get(k,'')).strip() for k in ('entry','exit','transition')):
+            raise ValueError('source and visible transition required for '+reference+(' '+label if label else ''))
+        proposed_ranges(r,windows[r['source']])
+    def check_performance(ref,r,hints,name):
+        for role,actor in hints.items():
+            if actor is not None and role in ref['roles'] and actor not in pool[r['source']].get('characters',[]):
+                raise ValueError('registered actor not present in every scene of '+role+'（'+name+'）')
+        selected=proposed_ranges(r,windows[r['source']])
+        scoped=[]
+        for w in windows[r['source']]:
+            ranges=selected.get(w['window'])
+            if not ranges:continue
+            scoped.append(dict(w,moments=[m for m in w['moments'] if any(
+                min(b,w['origin']+m['at'][1])-max(a,w['origin']+m['at'][0])>=.3 for a,b in ranges)]))
+        if not any(w['moments'] for w in scoped) and any(w['moments'] for w in windows[r['source']]):
+            raise ValueError(name+' 的所选秒数没有保留已登记的人物动作，按moments选。')
+        if not supports_performance(scoped,ref,hints):
+            raise ValueError(name+' 的所选秒数缺少所需人物/实际双方互动。按moments的actor、recipient及时间选。')
     def valid(v):
         rows=v['scenes']
         expected=[r['scene_id'] for r in refs]
@@ -472,9 +516,12 @@ def select(browser, data, feedback):
             raise ValueError('scenes须按参考顺序每场恰好一行（同场多个窗口写进同一行的takes）：期望'+str(expected)+
                              '，实际'+str([r['reference'] for r in rows]))
         for r in rows:
-            if r['source'] not in options[r['reference']] or not all(str(r.get(k,'')).strip() for k in ('entry','exit','transition')):
-                raise ValueError('source and visible transition required for '+r['reference'])
-            proposed_ranges(r,windows[r['source']])
+            check_shape(r,r['reference'])
+            b=r.get('backup')
+            if b is None:continue
+            if not isinstance(b,dict):raise ValueError(r['reference']+' 的backup须是对象或null')
+            check_shape(b,r['reference'],'backup')
+            if b['source']==r['source']:raise ValueError(r['reference']+' 的backup须是不同于主选的候选场景')
         hints=v.get('cast_hints',{})
         if not isinstance(hints,dict) or set(hints)!=roles:raise ValueError('map every reference role '+str(sorted(roles)))
         assigned=[a for a in hints.values() if a is not None]
@@ -482,31 +529,21 @@ def select(browser, data, feedback):
         looks=getattr(browser,'sequence_cast_looks',None)
         if looks and (any(len(set(g)&set(assigned))>1 for g in looks['lookalikes']) or hints not in looks['casts']):
             raise ValueError('图库实拍外观比较后，请沿用可区分且有候选的cast方案：'+str(looks['casts']))
-        for role,actor in hints.items():
-            if actor is not None and any(actor not in pool[r['source']].get('characters',[])
-                                       for ref,r in zip(refs,rows) if role in ref['roles']):
-                raise ValueError('registered actor not present in every scene of '+role)
         for ref,row in zip(refs,rows):
-            selected=proposed_ranges(row,windows[row['source']])
-            scoped=[]
-            for w in windows[row['source']]:
-                ranges=selected.get(w['window'])
-                if not ranges:continue
-                scoped.append(dict(w,moments=[m for m in w['moments'] if any(
-                    min(b,w['origin']+m['at'][1])-max(a,w['origin']+m['at'][0])>=.3 for a,b in ranges)]))
-            if not any(w['moments'] for w in scoped) and any(w['moments'] for w in windows[row['source']]):
-                raise ValueError(ref['scene_id']+' 的所选秒数没有保留已登记的人物动作，按moments选。')
-            if not supports_performance(scoped,ref,hints):
-                raise ValueError(ref['scene_id']+' 的所选秒数缺少所需人物/实际双方互动。按moments的actor、recipient及时间选。')
+            for label,r in (('',row),(' 的backup',row.get('backup'))):
+                if r is not None:check_performance(ref,r,hints,ref['scene_id']+label)
+            if row.get('backup') is None:
+                spare=[sid for sid in offered[ref['scene_id']] if sid!=row['source'] and all(
+                    a is None or role not in ref['roles'] or a in pool[sid].get('characters',[]) for role,a in hints.items())
+                    and supports_performance(windows[sid],ref,hints)]
+                if spare:raise ValueError(ref['scene_id']+' 还有能演这套cast的候选'+str(spare)+'，backup须从中选一个（没有时才填null）')
         return v
     choice=browser.d.call('material_scene_sequence_rank_1',prompt,valid)
     rows=choice['scenes']
     attempt=[(r['source'],r['takes']) for r in rows]
     try:
         for r in rows:
-            sid=r['source']
-            takes=proposed_ranges(r,windows[sid])
-            r.update(ground(browser,dict(pool[sid],window_ids=list(takes),takes=takes)))
+            r.update(ground_with_backup(browser,pool,windows,r))
         plan=compose(rows)
         plan['cast_hints']=choice.get('cast_hints',{})
         looks_by_code=scene_pick.appearances(data,shortlisted)
@@ -515,7 +552,7 @@ def select(browser, data, feedback):
         # Picture review, grounding or source reuse failed: stop with the evidence; no second pick.
         mismatch=isinstance(exc,PictureMismatch)
         detail=dict(references=[r['scene_id'] for r in refs],choice=choice,
-                    windows={r['source']:windows[r['source']] for r in rows})
+                    windows={sid:windows[sid] for r in rows for sid in [r['source'],(r.get('backup') or {}).get('source')] if sid})
         if mismatch:detail.update(review=exc.report,clips=exc.clips,video=exc.video)
         stop_pick(browser,'picture_mismatch' if mismatch else 'grounding',exc.problems if mismatch else [str(exc)],detail)
     group_units(plan,refs)
