@@ -301,8 +301,10 @@ def script_check(judge, rows):
         if [r['id'] for r in got] != ids or any(r['meaning'] not in STATES3 for r in got):
             raise ValueError('lines 须按顺序覆盖 ' + str(ids) + '，meaning 只能是 yes/partial/no')
         return v
-    text = ('下面每一行是改编成片的一句台词，和它替换的参考原句。改编可以换说法、换称呼，但这句在对话里的作用'
-            '（请求、拒绝、解释、质疑、夸奖、吩咐、包袱等）和关键信息应保留。逐行判断 meaning：yes/partial/no，并写 note。'
+    text = ('下面每一行是改编成片的一句台词，和它替换的参考原句。成片是用另一套动画素材重新演的，改编可以换说法、换称呼，'
+            '也可以把专有名词、商品、规格、数字换成改编故事里的对应物，只要它在对话里起同样的作用（比如原句用某个规格当进货底线，'
+            '改编换成另一个规格也当底线，算保留）。要判断的是这句在对话里的作用（请求、拒绝、解释、质疑、夸奖、吩咐、包袱等）'
+            '和推动情节的信息是否还在。逐行判断 meaning：yes/partial/no，并写 note。'
             '返回 JSON：{"lines":[{"id":"l1","meaning":"yes","note":"..."}]}。\n' + json.dumps(rows, ensure_ascii=False))
     return judge.ask('script_meaning', text, valid, tokens=3000)
 
@@ -377,7 +379,11 @@ def load_inputs(creative, film_dir):
         s = script.get(row['id'], {})
         refs = [turns[i] for i in s.get('reference_line_ids', []) if i in turns]
         span = (min(t['start_s'] for t in refs), max(t['end_s'] for t in refs)) if refs else None
-        lines.append(dict(id=row['id'], text=row['text'], role=s.get('role'), on_screen=row.get('on_screen', True),
+        # Older previews (11-15/16) kept only timing in the result; text and visibility come from the draft.
+        on_screen = row.get('on_screen')
+        if on_screen is None:
+            on_screen = any(turns.get(i, {}).get('on_screen', True) for i in s.get('reference_line_ids', [])) or not s.get('reference_line_ids')
+        lines.append(dict(id=row['id'], text=row.get('text') or s.get('text', ''), role=s.get('role'), on_screen=on_screen,
                           start_s=row['start_s'], end_s=row['end_s'], ref_span=span,
                           ref_text=' '.join(t.get('text', '') for t in refs)))
     return reference_path(creative), Path(result['final_video']), lines, cast, result
