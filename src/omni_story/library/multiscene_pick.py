@@ -45,6 +45,23 @@ def supports_performance(rows,ref,cast):
     return all(pair in pairs for pair in targets)
 
 
+def performance_gap(rows,ref,cast):
+    """What supports_performance found missing in these seconds, in words a repair can act on."""
+    moments=[m for w in rows for m in w.get('moments',[])]
+    need={cast[r]:r for r in ref['roles'] if cast.get(r)}
+    seen={a for m in moments for a in m['actors']} if moments else {a for w in rows for a in w['actors']}
+    out=['未出现：'+'、'.join(f'{role}({actor})' for actor,role in need.items() if actor not in seen)] if set(need)-seen else []
+    pairs={frozenset((m['actor'],m['recipient'])) for m in moments if m['actor'] and m['recipient']}
+    for t in ref.get('turns',[]):
+        if t.get('on_screen') is False or not cast.get(t.get('role')):continue
+        for other in t.get('addressee_roles',[]):
+            if other in ref['roles'] and cast.get(other) and frozenset((cast[t['role']],cast[other])) not in pairs:
+                out.append(f"缺{t['role']}({cast[t['role']]})与{other}({cast[other]})之间的moments互动")
+    hits=sorted({(w['window'],m['at'][0],m['at'][1]) for w in rows for m in w.get('moments',[])
+                 if frozenset((m['actor'],m['recipient']))<=set(need) and m['actor'] and m['recipient']})
+    return '；'.join(dict.fromkeys(out))+(('。所选秒数内已有的双人moments：'+str(hits[:6])) if hits else '')
+
+
 def window_options(browser, data, selected):
     """Window clocks and published identity clues for text selection; never imply co-presence."""
     codes = {info.get('entity_id'): code for code, info in data.get('characters', {}).items() if info.get('entity_id')}
@@ -529,7 +546,8 @@ def select(browser, data, feedback):
         if not any(w['moments'] for w in scoped) and any(w['moments'] for w in windows[r['source']]):
             raise ValueError(name+' 的所选秒数没有保留已登记的人物动作，按moments选。')
         if not supports_performance(scoped,ref,hints):
-            raise ValueError(name+' 的所选秒数缺少所需人物/实际双方互动。按moments的actor、recipient及时间选。')
+            raise ValueError(name+' 的所选秒数缺少所需人物/实际双方互动（'+performance_gap(scoped,ref,hints)+
+                             '）。换成窗口里登记了这对actor、recipient的moments时间。')
     def valid(v):
         rows=v['scenes']
         expected=[r['scene_id'] for r in refs]
@@ -565,6 +583,9 @@ def select(browser, data, feedback):
                     and supports_performance(windows[sid],ref,hints)]
                 if spare:raise ValueError(ref['scene_id']+' 还有能演这套cast的候选'+str(spare)+'，backup须从中选一个（没有时才填null）')
         return v
+    # 17 狂飙吃鱼 11-29: a reused pick reply that fails a sharpened check stopped bare on resume,
+    # while a fresh call gets two repairs; allow the one bounded correction (as at cast_looks).
+    valid.revalidated_protocol_repair=True
     try:
         choice=browser.d.call('material_scene_sequence_rank_1',prompt,valid)
     except ProviderOutputCut as cut:

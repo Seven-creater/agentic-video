@@ -623,3 +623,11 @@ def test_cut_off_pick_is_asked_once_more_in_compact_form(tmp_path,monkeypatch):
     MaterialBrowser.run(browser)
     assert stages==['material_scene_sequence_rank_1','material_scene_sequence_rank_1_compact']
     assert (tmp_path/'sequence_rank_output_cut.json').is_file()
+
+
+def test_performance_gap_names_the_missing_person_and_pair():
+    ref=dict(roles=['A','B'],turns=[dict(role='A',addressee_roles=['B'])])
+    rows=[dict(window='w',actors=['C1','C2'],moments=[dict(at=[0,2],actors=['C1'],actor='C1',recipient=None)])]
+    gap=multiscene_pick.performance_gap(rows,ref,{'A':'C1','B':'C2'})
+    assert 'B(C2)' in gap and '缺A(C1)与B(C2)' in gap
+    assert not multiscene_pick.supports_performance(rows,ref,{'A':'C1','B':'C2'})
