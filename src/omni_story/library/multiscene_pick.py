@@ -159,7 +159,12 @@ def visual_cast_options(browser, data, refs, options, windows):
         if isinstance(plans,dict):
             plans=v['casts']=[plans]
         if preferred and isinstance(plans,list):
-            plans=[preferred[entry-1] if type(entry) is int and 1<=entry<=len(preferred) else entry for entry in plans]
+            # 15 黑虎阿福 11-29: the model wrote the choice numbers as strings ("1"), three times.
+            number=lambda e:int(e) if isinstance(e,str) and e.strip().isdigit() else e
+            plans=[number(e) for e in plans]
+            if any(type(e) is int and not 1<=e<=len(preferred) for e in plans):
+                raise ValueError('casts只填1至'+str(len(preferred))+'的方案序号整数')
+            plans=[preferred[entry-1] if type(entry) is int else entry for entry in plans]
         if not isinstance(plans,list) or not plans:raise ValueError('casts须为分配数组，每组填写故事角色到照片编号。可选：'+str(codes))
         valid_plans=[]
         errors=[]

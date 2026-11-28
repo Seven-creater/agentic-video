@@ -305,7 +305,7 @@ def test_cast_choices_always_include_a_verified_plan_with_unprovable_roles_unbou
     seen={}
     def call(name,prompt,valid,path,*,image):
         seen['choices']=json.loads(prompt.split('\n',1)[1])['choices']
-        return valid(dict(lookalikes=[],casts=[1]))
+        return valid(dict(lookalikes=[],casts=['1']))
     b=SimpleNamespace(root=tmp_path,d=SimpleNamespace(call=call))
     looks=multiscene_pick.visual_cast_options(b,data,[ref],{'x':['one']},windows)
     assert dict(a=None,b=None) in seen['choices'].values()
