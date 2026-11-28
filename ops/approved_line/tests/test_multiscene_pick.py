@@ -242,6 +242,9 @@ def test_picked_seconds_intersect_only_the_retained_window():
             dict(window_id='win',source_start_s=106,source_end_s=115)]))
     result=multiscene_pick.ground(b,scene)
     assert result['usable_segments']==[dict(window_id='win',source_sha256='sha',source_start_s=106,source_end_s=109)]
+    outside=multiscene_pick.ground(b,dict(scene,takes={'win':[(101,104)]}))
+    assert outside['takes_replaced_by_audited_seconds' if False else 'takes_replaced_by_reviewed_seconds']
+    assert outside['usable_segments']==[dict(window_id='win',source_sha256='sha',source_start_s=106,source_end_s=113)]
 
 
 def test_partition_cannot_silently_omit_visible_beats():

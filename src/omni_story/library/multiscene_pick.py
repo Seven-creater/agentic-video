@@ -531,20 +531,29 @@ def ground(browser,scene):
     for wid in ids:
         if wid not in browser.visual:browser.watch(wid)
     audit=browser.audit_continuity(ids)
-    options=[]
+    options=[];audited=[]
     for g in (audit or {}).get('result',{}).get('groups',[]):
         gid='cg_'+json_sha(dict(media_sha256=audit['media_sha256'],group=g))[:16]
         part=browser.grounded_candidate(dict(scene_group_id=gid,limitations='',window_ids=list(browser.usable_group_windows(g))))
-        spans=[]
+        spans=[];whole=[]
         for seg in part['usable_segments']:
             a=max(seg['source_start_s'],scene['source_start_s']);b=min(seg['source_end_s'],scene['source_end_s'])
+            if b-a>=.3:whole.append(dict(seg,source_sha256=browser.by_id[seg['window_id']]['source_sha256'],source_start_s=a,source_end_s=b))
             for lower,upper in scene['takes'].get(seg['window_id'],[]):
                 start,end=max(a,lower),min(b,upper)
                 if end-start>=.3:spans.append(dict(seg,source_sha256=browser.by_id[seg['window_id']]['source_sha256'],source_start_s=start,source_end_s=end))
         if spans:options.append((sum(s['source_end_s']-s['source_start_s'] for s in spans),gid,spans))
+        if whole:audited.append((sum(s['source_end_s']-s['source_start_s'] for s in whole),gid,whole))
+    replaced=False
+    if not options and audited:
+        # The pick saw only catalog text; its seconds may fall where the continuity review cut
+        # the scene (13 自己吓自己 11-29: title and group-photo seconds). Keep the chosen scene and
+        # use its reviewed seconds instead (user 11-29); the picture review still judges them.
+        options,replaced=audited,True
     if not options:raise ValueError('no independently observed footage for '+scene['scene_id'])
     _,gid,spans=max(options,key=lambda o:o[0])
-    return dict(scene_group_id=gid,usable_segments=spans,window_ids=list(dict.fromkeys(s['window_id'] for s in spans)))
+    return dict(scene_group_id=gid,usable_segments=spans,window_ids=list(dict.fromkeys(s['window_id'] for s in spans)),
+                **({'takes_replaced_by_reviewed_seconds':True} if replaced else {}))
 
 
 def compose(rows):
