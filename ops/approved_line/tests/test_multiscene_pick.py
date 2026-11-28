@@ -631,3 +631,21 @@ def test_performance_gap_names_the_missing_person_and_pair():
     gap=multiscene_pick.performance_gap(rows,ref,{'A':'C1','B':'C2'})
     assert 'B(C2)' in gap and '缺A(C1)与B(C2)' in gap
     assert not multiscene_pick.supports_performance(rows,ref,{'A':'C1','B':'C2'})
+
+
+def test_review_format_errors_are_reported_together(tmp_path,monkeypatch):
+    import subprocess
+    rows=[part('a','one','w1',0,16),part('b','two','w2',0,16)]
+    refs=[dict(scene_id='a',roles=['boss']),dict(scene_id='b',roles=['boss'])]
+    def scene(ref,clip,at):
+        return dict(reference=ref,ok=True,people=[dict(role='boss',actor='C5',clip=clip,at_s=at,evidence='armor sits')],exchanges=[])
+    seen=[]
+    def call(stage,prompt,valid,media):
+        assert '不能作为clip' in prompt
+        with pytest.raises(ValueError) as e:valid(dict(scenes=[scene('a','REF1',17),scene('b','S2W1',3)],joins=[]))
+        seen.append(str(e.value))
+        return valid(dict(scenes=[scene('a','S1W1',3),scene('b','S2W1',3)],joins=[dict(to='b',ok=True,evidence='same boss walks on')]))
+    monkeypatch.setattr(subprocess,'run',lambda *args,**kwargs:None)
+    browser=SimpleNamespace(root=tmp_path,d=SimpleNamespace(call=call),proxies={w:{'proxy':{'source_start_s':0,'path':w+'.mp4'}} for w in ('w1','w2')})
+    multiscene_pick.review_sequence(browser,rows,refs,1,{'boss':'C5'},{'C5':'armor'})
+    assert 'a：' in seen[0] and 'REF' in seen[0] and '"b"' in seen[0] and '全部2场' in seen[0]

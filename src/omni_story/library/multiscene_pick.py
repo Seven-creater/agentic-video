@@ -755,18 +755,24 @@ def review_sequence(browser, rows, refs, index, hints, appearances):
                 raise ValueError('通过的场需提供people与exchanges数组，数组元素为证据对象')
         if [s.get('reference') for s in v['scenes']]!=[r['scene_id'] for r in refs]:
             raise ValueError('scenes须按参考顺序各一条：'+str([r['scene_id'] for r in refs]))
+        # 不烧心 11-21: at_s 19 on a 16 s clip turned a passed scene into "nobody there"
+        # and forced a whole new pick. A wrong clock is a reply-format error.
+        # 17 狂飙吃鱼 11-29: one scene and one dimension per message spent all three tries
+        # (REF labels, then a reply with one scene, then joins); report every problem at once.
+        problems=[]
         for scene in v['scenes']:
-            # 不烧心 11-21: at_s 19 on a 16 s clip turned a passed scene into "nobody there"
-            # and forced a whole new pick. A wrong clock is a reply-format error.
             bad=[row for k in ('people','exchanges') for row in (scene[k] if scene['ok'] else [])
                  if not clip_point(row,scene['reference'],clips)]
             if bad:
-                raise ValueError('people和exchanges的clip须是本场标签，at_s是该标签左上时钟的秒数（不小于0且小于时长），evidence不能为空。'
+                problems.append(scene['reference']+'：people和exchanges的clip须是本场S标签（不能填REF），at_s是该标签左上时钟的秒数（不小于0且小于时长），evidence不能为空。'
                     '本场各标签时长（秒）：'+json.dumps({k:c['duration'] for k,c in clips.items() if c['reference']==scene['reference']})+
-                    '；不合格条目：'+json.dumps(bad,ensure_ascii=False)[:800])
-        if [c['to'] for c in v['joins']]!=[r['scene_id'] for r in refs[1:]] or any(
-                type(c.get('ok')) is not bool or not c.get('evidence') for c in v['joins']):
-            raise ValueError('review every join in order with actual evidence')
+                    '；不合格条目：'+json.dumps(bad,ensure_ascii=False)[:500])
+        expected=[r['scene_id'] for r in refs[1:]]
+        got=[c.get('to') if isinstance(c,dict) else None for c in v['joins']]
+        if got!=expected or any(not isinstance(c,dict) or type(c.get('ok')) is not bool or not c.get('evidence') for c in v['joins']):
+            problems.append('joins须按顺序各一条，to依次为'+json.dumps(expected,ensure_ascii=False)+'，实际为'+
+                            json.dumps(got,ensure_ascii=False)[:300]+'；每条要布尔ok和非空evidence')
+        if problems:raise ValueError('须同时修正以下全部问题，scenes仍须全部'+str(len(refs))+'场：'+'；'.join(problems))
         return v
     contracts=[]
     previous=set()
@@ -784,7 +790,7 @@ def review_sequence(browser, rows, refs, index, hints, appearances):
         '按实际画面辨认演员。已知编号用编号，未知演员自取全片一致的ID。不同角色须不同演员，同一角色再次登场须同一演员。'
         '检查本段谁向谁说、谁听、相邻段谁留下、谁换进来。两个人刚好都出现不能说明有交流；可以用正反打、朝向、指示和反应建立关系。'
         '画外音不要求说者动嘴，回忆按picture_beats核对先后，不要求所有人同框。角色对不上、实际无法辨认或缺少关键互动就写ok=false，并指出哪段缺什么。'
-        'people每个需要的角色一条，exchanges写能辨认的说者actor与听者actor的方向，每种实际方向一条。at_s是所报clip左上显示的本段秒数。'
+        'people每个需要的角色一条，exchanges写能辨认的说者actor与听者actor的方向，每种实际方向一条。clip只能填本场的S标签（REF是参考对照，不能作为clip），at_s是所报clip左上显示的本段秒数且小于该标签时长。'
         '返回 {"scenes":[{"reference":"参考ID","ok":true,"reason":"可见依据或缺口","people":[{"role":"参考角色","actor":"演员ID","clip":"标签","at_s":1,"evidence":"外观及动作"}],'
         '"exchanges":[{"speaker":"演员ID","listener":"演员ID","clip":"标签","at_s":1,"evidence":"可见交流"}]}],"joins":[{"to":"下一段参考ID","ok":true,"evidence":"两段具体交接"}]}。\n'
         +json.dumps(dict(reference=contracts,cast=hints,appearance={c:appearances.get(c,'') for c in hints.values() if c},clips=clips),ensure_ascii=False))
