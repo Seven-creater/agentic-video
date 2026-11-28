@@ -654,3 +654,23 @@ def test_review_format_errors_are_reported_together(tmp_path,monkeypatch):
     browser=SimpleNamespace(root=tmp_path,d=SimpleNamespace(call=call),proxies={w:{'proxy':{'source_start_s':0,'path':w+'.mp4'}} for w in ('w1','w2')})
     multiscene_pick.review_sequence(browser,rows,refs,1,{'boss':'C5'},{'C5':'armor'})
     assert 'a：' in seen[0] and 'REF' in seen[0] and '"b"' in seen[0] and '全部2场' in seen[0]
+
+
+def test_cut_text_reply_is_asked_once_more_shorter_except_where_handled(monkeypatch):
+    from omni_story.library import story_dialogue
+    from omni_story.library.autonomous_material import Discovery
+    from omni_story.library.state import ProviderOutputCut
+    seen=[]
+    def base(self,name,prompt,validate,media=None,*,image=False):
+        seen.append(name)
+        if not name.endswith('_cutretry'):raise ProviderOutputCut(name,'glm_1','{"reference_checks":[{"ev')
+        assert '被服务商截断' in prompt
+        return {'ok':True}
+    monkeypatch.setattr(Discovery,'call',base)
+    d=story_dialogue.StoryDialogue.__new__(story_dialogue.StoryDialogue)
+    d.state=SimpleNamespace(set_artifact=lambda *a,**k:None)
+    valid=lambda v:v
+    assert d.call('material_scene_script_story_review_1_0','p',valid)=={'ok':True}
+    assert seen==['material_scene_script_story_review_1_0','material_scene_script_story_review_1_0_cutretry']
+    with pytest.raises(ProviderOutputCut):d.call('material_scene_sequence_rank_1','p',valid)
+    with pytest.raises(ProviderOutputCut):d.call('material_scene_browser_decide_1','p',valid)
