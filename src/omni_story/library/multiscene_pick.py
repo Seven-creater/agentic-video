@@ -332,9 +332,16 @@ def ground_with_backup(browser, pool, windows, row):
                     primary_unusable=dict(primary,reason=str(exc)))
 
 
-def backup_rows(browser, pool, windows, rows, report):
-    """Rows with each review-rejected scene replaced by its unused backup; None if nothing can change."""
+def backup_rows(browser, pool, windows, rows, report, problems=()):
+    """Rows with each review-rejected scene replaced by its unused backup; None if nothing can change.
+
+    A scene is rejected when the reviewer says so or when check_performances does (17 狂飙吃鱼
+    11-29: ok=true but a required speaking direction missing); its problems start with the id."""
     reasons={s['reference']:s.get('reason','') for s in report.get('scenes',[]) if s.get('ok') is not True}
+    ids={r['reference'] for r in rows}
+    for text in problems:
+        sid=str(text).split(' ',1)[0]
+        if sid in ids:reasons.setdefault(sid,str(text))
     out=[];changed=False
     for r in rows:
         b=r.get('backup')
@@ -610,7 +617,7 @@ def select(browser, data, feedback):
         except PictureMismatch as first:
             # The pick was told its backup is used whenever the watched picture proves unusable;
             # the sequence review is that discovery too (15 黑虎阿福 11-29). One swap, no second pick.
-            swapped=backup_rows(browser,pool,windows,rows,first.report)
+            swapped=backup_rows(browser,pool,windows,rows,first.report,first.problems)
             if swapped is None:raise
             rows=swapped
             attempt=[(r['source'],r['takes']) for r in rows]

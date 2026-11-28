@@ -590,6 +590,11 @@ def test_review_rejection_swaps_in_the_unused_backup_once(tmp_path,monkeypatch):
     assert reviewed==[(1,['s1','s2']),(2,['s1','s3'])]
     b=json.loads((tmp_path/'scene_pick.json').read_text())['plan']['scene_sequence'][1]
     assert b['source']=='s3' and b['primary_unusable']=={**b['primary_unusable'],'source':'s2','reason':'review: 黑条挡脸'}
+    # a scene the program rejects (ok=true, direction missing) is swapped too
+    row=dict(reference='b',source='s2',takes=[],entry='e',exit='x',transition='t',backup=dict(source='s3',takes=[],entry='e3',exit='x',transition='t'))
+    monkeypatch.setattr(multiscene_pick,'ground_with_backup',lambda browser,pool,windows,r:dict(usable_segments=[]))
+    out=multiscene_pick.backup_rows(None,{},{},[row],dict(scenes=[dict(reference='b',ok=True)]),['b 缺少说者到听者的实际交流 [(X, Y)]'])
+    assert out[0]['source']=='s3' and out[0]['primary_unusable']['reason'].startswith('review: b 缺少')
     # a backup already used by grounding is not swapped again
     assert multiscene_pick.backup_rows(None,{},{},[dict(b)],dict(scenes=[dict(reference='b',ok=False)])) is None
 
