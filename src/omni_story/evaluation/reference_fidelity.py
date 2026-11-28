@@ -389,11 +389,51 @@ def load_inputs(creative, film_dir):
     return reference_path(creative), Path(result['final_video']), lines, cast, result
 
 
-def evaluate(home, creative, film_dir, out, *, paid, asr_model=None):
+def verified_turns(creative):
+    """Verified reference turns from the nearest ledger that recorded them (resumed drafts keep them upstream)."""
+    for folder in [Path(creative), *Path(creative).parents]:
+        ledger = folder / 'library_state.json'
+        if ledger.is_file():
+            anchor = read(ledger).get('artifacts', {}).get('reference_turns_verified')
+            if anchor:
+                return {l['line_id']: l for l in read(Path(anchor[-1]['path']))['lines']}
+        if folder.name == 'trials':
+            break
+    return {}
+
+
+def load_manifest(path):
+    """Films cut outside the standard preview (independent edits, mouth trials) describe themselves:
+    {"reference","film","creative","lines":[{"id","start_s","end_s"}]}; text, role and the replaced
+    reference lines come from the draft's own script."""
+    m = read(path)
+    creative = Path(m['creative'])
+    script = {l['line_id']: l for l in read(creative / 'dialogue_script.json')['lines']}
+    turns = verified_turns(creative)
+    lock = read(creative / 'material_lock.json') if (creative / 'material_lock.json').is_file() else {}
+    cast = {}
+    for scene in lock.get('scenes', []):
+        for role, person in (scene.get('role_bindings') or {}).items():
+            cast.setdefault(role, f"{role}（{person.get('appearance', '')}）")
+    lines = []
+    for row in m['lines']:
+        s = script[row['id']]
+        refs = [turns[i] for i in s.get('reference_line_ids', []) if i in turns]
+        span = (min(t['start_s'] for t in refs), max(t['end_s'] for t in refs)) if refs else None
+        on_screen = row.get('on_screen')
+        if on_screen is None:
+            on_screen = any(t.get('on_screen', True) for t in refs) or not refs
+        lines.append(dict(id=row['id'], text=s.get('text', ''), role=s.get('role'), on_screen=on_screen,
+                          start_s=row['start_s'], end_s=row['end_s'], ref_span=span,
+                          ref_text=' '.join(t.get('text', '') for t in refs)))
+    return Path(m['reference']), Path(m['film']), lines, cast, dict(quality_status=m.get('program_quality_status'))
+
+
+def evaluate(home, creative, film_dir, out, *, paid, asr_model=None, manifest=None):
     out = Path(out)
-    reference, film, lines, cast, result = load_inputs(creative, film_dir)
+    reference, film, lines, cast, result = load_manifest(manifest) if manifest else load_inputs(creative, film_dir)
     judge = OmniJudge(home, out, paid=paid)
-    report = dict(policy=POLICY, judge_model=MODEL, creative=str(creative), film=str(film),
+    report = dict(policy=POLICY, judge_model=MODEL, creative=str(creative), manifest=str(manifest) if manifest else None, film=str(film),
                   film_sha256=sha256_file(film), program_quality_status=result.get('quality_status'),
                   technical=technical(film, reference))
     if asr_model:
@@ -449,13 +489,14 @@ def markdown(r):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--home', required=True)
-    ap.add_argument('--creative', required=True)
-    ap.add_argument('--film-dir', required=True, help='folder holding dialogue_result.json')
+    ap.add_argument('--creative')
+    ap.add_argument('--film-dir', help='folder holding dialogue_result.json')
+    ap.add_argument('--manifest', help='film described by a manifest instead of a standard preview folder')
     ap.add_argument('--out', required=True)
     ap.add_argument('--asr-model')
     ap.add_argument('--paid', action='store_true', help='allow paid Qwen-Omni requests')
     a = ap.parse_args()
-    r = evaluate(a.home, a.creative, a.film_dir, a.out, paid=a.paid, asr_model=a.asr_model)
+    r = evaluate(a.home, a.creative or '', a.film_dir or '', a.out, paid=a.paid, asr_model=a.asr_model, manifest=a.manifest)
     print(json.dumps({k: r[k]['score'] for k in ('story', 'picture', 'script', 'lipsync')}, ensure_ascii=False))
 
 
