@@ -313,6 +313,25 @@ def ground_with_backup(browser, pool, windows, row):
                     primary_unusable=dict(primary,reason=str(exc)))
 
 
+def backup_rows(browser, pool, windows, rows, report):
+    """Rows with each review-rejected scene replaced by its unused backup; None if nothing can change."""
+    reasons={s['reference']:s.get('reason','') for s in report.get('scenes',[]) if s.get('ok') is not True}
+    out=[];changed=False
+    for r in rows:
+        b=r.get('backup')
+        if r['reference'] not in reasons or not isinstance(b,dict) or 'primary_unusable' in r or b['source']==r['source']:
+            out.append(r);continue
+        try:
+            grounded=ground_with_backup(browser,pool,windows,b)
+        except ValueError as exc:
+            raise ValueError(f"review rejected {r['reference']}: {reasons[r['reference']]}; backup {b['source']}: {exc}") from exc
+        primary={k:r[k] for k in ('source','takes','entry','exit','transition')}
+        out.append(dict(r,**grounded,**{k:b[k] for k in ('source','takes','entry','exit','transition')},
+                        primary_unusable=dict(primary,reason='review: '+reasons[r['reference']])))
+        changed=True
+    return out if changed else None
+
+
 def stop_pick(browser, kind, problems, detail):
     """Record why the only multi-scene pick failed and stop (user 11-21: a second pick never recovered one)."""
     write_json(browser.root/'scene_pick_failure.json',
@@ -544,10 +563,22 @@ def select(browser, data, feedback):
     try:
         for r in rows:
             r.update(ground_with_backup(browser,pool,windows,r))
-        plan=compose(rows)
-        plan['cast_hints']=choice.get('cast_hints',{})
         looks_by_code=scene_pick.appearances(data,shortlisted)
-        plan['transition_review']=review_sequence(browser,rows,refs,1,choice['cast_hints'],looks_by_code)
+        def perform(index,current):
+            plan=compose(current)
+            plan['cast_hints']=choice.get('cast_hints',{})
+            plan['transition_review']=review_sequence(browser,current,refs,index,choice['cast_hints'],looks_by_code)
+            return plan
+        try:
+            plan=perform(1,rows)
+        except PictureMismatch as first:
+            # The pick was told its backup is used whenever the watched picture proves unusable;
+            # the sequence review is that discovery too (15 黑虎阿福 11-29). One swap, no second pick.
+            swapped=backup_rows(browser,pool,windows,rows,first.report)
+            if swapped is None:raise
+            rows=swapped
+            attempt=[(r['source'],r['takes']) for r in rows]
+            plan=perform(2,rows)
     except ValueError as exc:
         # Picture review, grounding or source reuse failed: stop with the evidence; no second pick.
         mismatch=isinstance(exc,PictureMismatch)
