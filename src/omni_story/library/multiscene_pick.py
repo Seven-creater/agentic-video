@@ -544,7 +544,13 @@ def select(browser, data, feedback):
             check_shape(b,r['reference'],'backup')
             if b['source']==r['source']:raise ValueError(r['reference']+' 的backup须是不同于主选的候选场景')
         hints=v.get('cast_hints',{})
-        if not isinstance(hints,dict) or set(hints)!=roles:raise ValueError('map every reference role '+str(sorted(roles)))
+        if not isinstance(hints,dict):raise ValueError('cast_hints须是对象，键恰好为参考角色 '+str(sorted(roles)))
+        missing=roles-set(hints)
+        if missing:raise ValueError('cast_hints缺少参考角色 '+str(sorted(missing))+'；键须恰好为 '+str(sorted(roles)))
+        if set(hints)-roles:
+            # 17 狂飙吃鱼 11-29: people seen only in must_see/picture_beats (no performance unit) were
+            # added as keys; nothing downstream reads them, and the old message read as satisfied.
+            hints=v['cast_hints']={r:hints[r] for r in sorted(roles)}
         assigned=[a for a in hints.values() if a is not None]
         if len(assigned)!=len(set(assigned)):raise ValueError('different recurring roles cannot share one actor')
         looks=getattr(browser,'sequence_cast_looks',None)

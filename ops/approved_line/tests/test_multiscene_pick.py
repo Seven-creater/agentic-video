@@ -101,9 +101,12 @@ def test_browser_picks_once_and_stops_with_the_failed_review(tmp_path,monkeypatc
               for r,s in zip(('a','b'),('s1','s2'))]
         with pytest.raises(ValueError,match='恰好一行'):valid(dict(scenes=rows+rows[1:],cast_hints={'X':'C1'}))
         with pytest.raises(ValueError):valid(dict(scenes=rows,cast_hints={'X':'unknown'}))
+        with pytest.raises(ValueError,match=r"缺少参考角色 \['X'\]"):valid(dict(scenes=rows,cast_hints={'Y':'C1'}))
         with pytest.raises(ValueError,match=r"backup须从中选一个"):valid(dict(scenes=rows,cast_hints={'X':'C1'}))
         rows[1]['backup']=dict(rows[1],source='s3',takes=[dict(window='s3',start_s=0,end_s=4)])
-        return valid(dict(scenes=rows,cast_hints={'X':'C1'}))
+        extra=valid(dict(scenes=rows,cast_hints={'X':'C1','bystander':'C9'}))   # role only in must_see
+        assert extra['cast_hints']=={'X':'C1'}
+        return extra
     browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
         catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in data['scenes']],isolated_page_call=lambda:None,root=tmp_path)
     browser.d.records={s:[{'observation_id':s}] for s in data['scenes']}
