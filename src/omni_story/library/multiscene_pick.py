@@ -52,10 +52,13 @@ def performance_gap(rows,ref,cast):
     seen={a for m in moments for a in m['actors']} if moments else {a for w in rows for a in w['actors']}
     out=['未出现：'+'、'.join(f'{role}({actor})' for actor,role in need.items() if actor not in seen)] if set(need)-seen else []
     pairs={frozenset((m['actor'],m['recipient'])) for m in moments if m['actor'] and m['recipient']}
+    named=set()   # the pair check is unordered; one line per pair, not one per speaking direction
     for t in ref.get('turns',[]):
         if t.get('on_screen') is False or not cast.get(t.get('role')):continue
         for other in t.get('addressee_roles',[]):
-            if other in ref['roles'] and cast.get(other) and frozenset((cast[t['role']],cast[other])) not in pairs:
+            pair=frozenset((cast[t['role']],cast.get(other)))
+            if other in ref['roles'] and cast.get(other) and pair not in pairs and pair not in named:
+                named.add(pair)
                 out.append(f"缺{t['role']}({cast[t['role']]})与{other}({cast[other]})之间的moments互动")
     hits=sorted({(w['window'],m['at'][0],m['at'][1]) for w in rows for m in w.get('moments',[])
                  if frozenset((m['actor'],m['recipient']))<=set(need) and m['actor'] and m['recipient']})
@@ -556,18 +559,26 @@ def select(browser, data, feedback):
             raise ValueError(name+' 的所选秒数缺少所需人物/实际双方互动（'+performance_gap(scoped,ref,hints)+
                              '）。换成窗口里登记了这对actor、recipient的moments时间。')
     def valid(v):
+        # 21 薛甄珠吵架 11-29: one problem per reply let cast, scene_1 and scene_2's backup surface
+        # one repair at a time and used up the repairs. Everything checkable is reported together
+        # (as the sequence review does since INC-20261129-08); only a wrong row layout stops early.
         rows=v['scenes']
         expected=[r['scene_id'] for r in refs]
         if [r['reference'] for r in rows]!=expected:
             raise ValueError('scenes须按参考顺序每场恰好一行（同场多个窗口写进同一行的takes）：期望'+str(expected)+
                              '，实际'+str([r['reference'] for r in rows]))
-        for r in rows:
-            check_shape(r,r['reference'])
+        problems=[]
+        def note(check,*args):
+            try:check(*args);return True
+            except ValueError as e:problems.append(str(e));return False
+        shaped=set()   # (row index, '' or 'backup') whose seconds can be checked
+        for i,r in enumerate(rows):
+            if note(check_shape,r,r['reference']):shaped.add((i,''))
             b=r.get('backup')
             if b is None:continue
-            if not isinstance(b,dict):raise ValueError(r['reference']+' 的backup须是对象或null')
-            check_shape(b,r['reference'],'backup')
-            if b['source']==r['source']:raise ValueError(r['reference']+' 的backup须是不同于主选的候选场景')
+            if not isinstance(b,dict):problems.append(r['reference']+' 的backup须是对象或null');continue
+            if b.get('source')==r.get('source'):problems.append(r['reference']+' 的backup须是不同于主选的候选场景');continue
+            if note(check_shape,b,r['reference'],'backup'):shaped.add((i,'backup'))
         hints=v.get('cast_hints',{})
         if not isinstance(hints,dict):raise ValueError('cast_hints须是对象，键恰好为参考角色 '+str(sorted(roles)))
         missing=roles-set(hints)
@@ -576,19 +587,26 @@ def select(browser, data, feedback):
             # 17 狂飙吃鱼 11-29: people seen only in must_see/picture_beats (no performance unit) were
             # added as keys; nothing downstream reads them, and the old message read as satisfied.
             hints=v['cast_hints']={r:hints[r] for r in sorted(roles)}
-        assigned=[a for a in hints.values() if a is not None]
-        if len(assigned)!=len(set(assigned)):raise ValueError('different recurring roles cannot share one actor')
         looks=getattr(browser,'sequence_cast_looks',None)
-        if looks and (any(len(set(g)&set(assigned))>1 for g in looks['lookalikes']) or hints not in looks['casts']):
-            raise ValueError('图库实拍外观比较后，请沿用可区分且有候选的cast方案：'+str(looks['casts']))
-        for ref,row in zip(refs,rows):
-            for label,r in (('',row),(' 的backup',row.get('backup'))):
-                if r is not None:check_performance(ref,r,hints,ref['scene_id']+label)
-            if row.get('backup') is None:
+        if looks and len(looks['casts'])==1 and hints!=looks['casts'][0]:
+            # 21 薛甄珠吵架 11-29: with one verified cast the program has already decided it; asking
+            # the model to echo it back spent a repair and carried no choice. Seconds are checked
+            # against that cast below.
+            hints=v['cast_hints']=dict(looks['casts'][0])
+        assigned=[a for a in hints.values() if a is not None]
+        if len(assigned)!=len(set(assigned)):problems.append('different recurring roles cannot share one actor')
+        elif looks and (any(len(set(g)&set(assigned))>1 for g in looks['lookalikes']) or hints not in looks['casts']):
+            problems.append('cast_hints须原样等于visual_cast_options.casts之一（null保持null）：'+str(looks['casts']))
+        for i,(ref,row) in enumerate(zip(refs,rows)):
+            for label,r in (('',row),('backup',row.get('backup'))):
+                if (i,label) in shaped:note(check_performance,ref,r,hints,ref['scene_id']+(' 的backup' if label else ''))
+            if row.get('backup') is None and (i,'') in shaped:
                 spare=[sid for sid in offered[ref['scene_id']] if sid!=row['source'] and all(
                     a is None or role not in ref['roles'] or a in pool[sid].get('characters',[]) for role,a in hints.items())
                     and supports_performance(windows[sid],ref,hints)]
-                if spare:raise ValueError(ref['scene_id']+' 还有能演这套cast的候选'+str(spare)+'，backup须从中选一个（没有时才填null）')
+                if spare:problems.append(ref['scene_id']+' 还有能演这套cast的候选'+str(spare)+'，backup须从中选一个（没有时才填null）')
+        if problems:
+            raise ValueError('须同时修正以下全部问题，scenes仍须全部'+str(len(refs))+'场：'+'；'.join(dict.fromkeys(problems)))
         return v
     # 17 狂飙吃鱼 11-29: a reused pick reply that fails a sharpened check stopped bare on resume,
     # while a fresh call gets two repairs; allow the one bounded correction (as at cast_looks).

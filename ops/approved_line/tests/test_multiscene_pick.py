@@ -665,6 +665,52 @@ def test_performance_gap_names_the_missing_person_and_pair():
     assert not multiscene_pick.supports_performance(rows,ref,{'A':'C1','B':'C2'})
 
 
+def test_pick_reports_all_seconds_problems_at_once_and_takes_the_only_verified_cast(tmp_path,monkeypatch):
+    # 21 薛甄珠吵架 11-29: cast echo, scene_1's seconds and scene_2's backup surfaced one per repair.
+    from omni_story.library.material_browser import MaterialBrowser
+    from omni_story.library import scene_pick
+    refs=[dict(scene_id='a',roles=['X','Y'],line_ids=[1],turns=[dict(role='X',addressee_roles=['Y'])]),
+          dict(scene_id='b',roles=['X'],line_ids=[])]
+    data=dict(characters={'C1':{'appearance':'red','entity_id':'e1'},'C2':{'appearance':'blue','entity_id':'e2'}},
+              scenes={s:dict(record=s,window_ids=[s],characters=['C1','C2'],source_start_s=0,source_end_s=4) for s in ('s1','s2','s3','s4')})
+    roles=[dict(role_id='A',entity_id='e1',identity_confirmed=True),dict(role_id='B',entity_id='e2',identity_confirmed=True)]
+    talk=dict(roles=roles,events=[dict(local_start_s=0,local_end_s=2,role_ids=['A','B'],actor_id='A',recipient_id='B'),
+                                  dict(local_start_s=2,local_end_s=4,role_ids=['A'],actor_id='A')])
+    split=dict(roles=roles,events=[dict(local_start_s=0,local_end_s=2,role_ids=['A'],actor_id='A'),
+                                   dict(local_start_s=2,local_end_s=4,role_ids=['B'],actor_id='B')])
+    observed={'s1':talk,'s2':talk,'s3':split,'s4':split}
+    monkeypatch.setattr(multiscene_pick,'visual_cast_options',lambda *a:dict(casts=[{'X':'C1','Y':'C2'}],lookalikes=[]))
+    replies=[]
+    def call(stage,prompt,valid,*args):
+        if 'page' in stage:return valid(dict(options={'a':['s1','s2'],'b':['s3','s4']}))
+        row=lambda r,s,a,b:dict(reference=r,source=s,entry='in',exit='out',transition='t',takes=[dict(window=s,start_s=a,end_s=b)])
+        first=dict(cast_hints={'X':'C2','Y':'C1'},scenes=[dict(row('a','s1',2,4),backup=row('a','s2',0,2)),
+                                                          dict(row('b','s3',0,2),backup=row('b','s4',2,4))])
+        with pytest.raises(ValueError) as err:valid(first)
+        replies.append(str(err.value))
+        fixed=dict(cast_hints={'X':'C2','Y':'C1'},scenes=[dict(row('a','s1',0,2),backup=row('a','s2',0,2)),
+                                                          dict(row('b','s3',0,2),backup=row('b','s4',0,2))])
+        return valid(fixed)
+    browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
+        catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in data['scenes']],isolated_page_call=lambda:None,root=tmp_path)
+    browser.d.records={s:[{'observation_id':s}] for s in data['scenes']}
+    browser.d.route.store=SimpleNamespace(get=lambda oid:dict(window=dict(source_start_s=0,source_end_s=4,observation=observed[oid])))
+    monkeypatch.setattr(scene_pick,'load',lambda root:data)
+    monkeypatch.setattr(multiscene_pick,'ground',lambda browser,scene:dict(window_ids=scene['window_ids'],usable_segments=[
+        dict(window_id=scene['window_ids'][0],source_sha256='x',source_start_s=0,source_end_s=4)]))
+    monkeypatch.setattr(multiscene_pick,'review_sequence',lambda *a:{})
+    monkeypatch.setattr(multiscene_pick,'compose',lambda rows:dict(scene_sequence=[dict(r) for r in rows]))
+    monkeypatch.setattr(multiscene_pick,'group_units',lambda plan,refs:None)
+    plan=MaterialBrowser.run(browser)
+    message=replies[0]
+    assert '须同时修正以下全部问题' in message and 'cast_hints' not in message
+    assert 'a 的所选秒数' in message and 'b 的backup' in message and '未出现：X(C1)' in message
+    assert message.count('之间的moments互动')<=1
+    import json
+    saved=json.loads((tmp_path/'scene_pick.json').read_text())['plan']
+    assert saved['cast_hints']=={'X':'C1','Y':'C2'}
+
+
 def test_review_format_errors_are_reported_together(tmp_path,monkeypatch):
     import subprocess
     rows=[part('a','one','w1',0,16),part('b','two','w2',0,16)]
