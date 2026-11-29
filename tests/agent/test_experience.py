@@ -187,7 +187,12 @@ class ExperienceTest(unittest.TestCase):
             'view',
             return_value={'observation_id': 'v', 'observation': '独立观察'},
         ) as view:
-            media.audition(self.root, {}, [(shot, 0.1, 8), (shot, 0.4, 9)], 'dialogue')
+            result = media.audition(
+                self.root, {}, [(shot, 0.1, 8), (shot, 0.4, 9)], 'dialogue'
+            )
+            self.assertEqual(result['montage_frame_ranges_30fps'], [[0, 8], [8, 17]])
+            self.assertIn('第2段[0.267,0.567)', view.call_args.args[5])
+            self.assertEqual(view.call_args.kwargs['fps'], 30)
             clip = view.call_args.args[2]
             meta = json.loads(
                 subprocess.check_output(

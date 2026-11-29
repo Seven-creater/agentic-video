@@ -351,6 +351,7 @@ class Tools:
         item = {
             'stage': stage,
             'clips': clips,
+            'montage_frame_ranges_30fps': result['montage_frame_ranges_30fps'],
             'observation_id': result['observation_id'],
             'observation': result['observation'][:500],
         }

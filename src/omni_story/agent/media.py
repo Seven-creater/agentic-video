@@ -58,12 +58,12 @@ def duration(path):
     )
 
 
-def proxy(source, start, end, dest, masks=()):
+def proxy(source, start, end, dest, masks=(), *, fps=8):
     if not 0 <= start < end or end - start < 0.15:
         raise ValueError('观看起止时间无效')
     # The vision endpoint expects at least a second even for a short reaction.
     graph = masked_graph(640, 360, masks, end - start)
-    graph += ';[picture]fps=8,tpad=stop_mode=clone:stop_duration=1[video]'
+    graph += f';[picture]fps={fps},tpad=stop_mode=clone:stop_duration=1[video]'
     tmp = dest.with_suffix('.part.mp4')
     ff(
         '-ss',
@@ -115,7 +115,7 @@ def masked_graph(w, h, masks, span):
     )
 
 
-def view(root, config, source, start, end, question, masks=()):
+def view(root, config, source, start, end, question, masks=(), *, fps=8):
     spec = {
         'source': str(source),
         'identity': [source.stat().st_size, source.stat().st_mtime_ns],
@@ -125,6 +125,8 @@ def view(root, config, source, start, end, question, masks=()):
         'question': question,
         'model': 'glm-5.3-flash',
     }
+    sampling = {'fps': fps} if fps != 8 else {}
+    spec.update(sampling)
     folder = root / 'vision' / digest(spec)
     folder.mkdir(parents=True, exist_ok=True)
     result = folder / 'received.json'
@@ -138,7 +140,7 @@ def view(root, config, source, start, end, question, masks=()):
                 '已有同一视觉请求的提交回执，结果未确认。先核对回执，避免重复发送。'
             )
         media = folder / 'clip.mp4'
-        proxy(source, start, end, media, masks)
+        proxy(source, start, end, media, masks, **sampling)
         request = {
             'name': 'analyze_video',
             'arguments': {'video_source': str(media), 'prompt': question},
@@ -497,4 +499,22 @@ def audition(root, config, cuts, stage):
         else '只按先后描述画面中各人的外观、嘴是否可见，谁先张开、合上或保持原状。'
         '微笑、眨眼和身体移动分别记录；分辨不了就说看不清。'
     )
-    return view(root, config, clip, 0, duration(clip), question)
+    ranges = []
+    start = 0
+    for _, _, frames in cuts:
+        ranges.append([start, start + frames])
+        start += frames
+    boundaries = '、'.join(
+        f'第{i}段[{a / 30:.3f},{b / 30:.3f})秒' for i, (a, b) in enumerate(ranges, 1)
+    )
+    question += f' 小样剪点为{boundaries}。每段单独回答，只比较该段内部的变化。'
+    reply = view(
+        root,
+        config,
+        clip,
+        0,
+        duration(clip),
+        question,
+        fps=30 if stage == 'dialogue' else 8,
+    )
+    return {**reply, 'montage_frame_ranges_30fps': ranges}
