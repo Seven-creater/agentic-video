@@ -538,11 +538,20 @@ def select(browser, data, feedback):
     looks=browser.sequence_cast_looks=visual_cast_options(browser,data,refs,options,windows)
     if looks:
         prompt=with_cast_choices(prompt,looks)+'\n选其中一个外观可辨方案，在其覆盖的窗口中挑选有互动的秒数。'
+    # 21 薛甄珠吵架 11-29 (user: fill from the picture first, merge only if that fails): a role left
+    # null for lack of timed exchange records was never filled by anyone, so the picture review
+    # found it missing in every unit. The pick now casts it from people registered in the chosen
+    # scenes; who talks to whom is then established on the watched picture.
+    unbound=sorted({r for c in (looks or {}).get('casts',[]) for r,a in c.items() if a is None})
+    if unbound:
+        prompt+=('\ncast里值为null的角色'+str(unbound)+'须补认：从所选素材场景已登记的演员里另找一名演员填进cast_hints，'
+                 '不能是其他角色的演员，也不能与他们在lookalikes同组；所选秒数要有这名演员出现。'
+                 '他和谁说话之后由画面复核确认，不要求moments里有对话记录。所有候选里确实找不到才保持null。')
     def check_shape(r,reference,label=''):
         if r.get('source') not in options[reference] or not all(str(r.get(k,'')).strip() for k in ('entry','exit','transition')):
             raise ValueError('source and visible transition required for '+reference+(' '+label if label else ''))
         proposed_ranges(r,windows[r['source']])
-    def check_performance(ref,r,hints,name):
+    def check_performance(ref,r,hints,name,filled=()):
         for role,actor in hints.items():
             if actor is not None and role in ref['roles'] and actor not in pool[r['source']].get('characters',[]):
                 raise ValueError('registered actor not present in every scene of '+role+'（'+name+'）')
@@ -555,9 +564,17 @@ def select(browser, data, feedback):
                 min(b,w['origin']+m['at'][1])-max(a,w['origin']+m['at'][0])>=.3 for a,b in ranges)]))
         if not any(w['moments'] for w in scoped) and any(w['moments'] for w in windows[r['source']]):
             raise ValueError(name+' 的所选秒数没有保留已登记的人物动作，按moments选。')
-        if not supports_performance(scoped,ref,hints):
-            raise ValueError(name+' 的所选秒数缺少所需人物/实际双方互动（'+performance_gap(scoped,ref,hints)+
+        # A role filled from the picture is held to presence here; its exchanges are reviewed on screen.
+        strict={role:(None if role in filled else actor) for role,actor in hints.items()}
+        if not supports_performance(scoped,ref,strict):
+            raise ValueError(name+' 的所选秒数缺少所需人物/实际双方互动（'+performance_gap(scoped,ref,strict)+
                              '）。换成窗口里登记了这对actor、recipient的moments时间。')
+        for role in filled:
+            actor=hints[role]
+            timed=any(w['moments'] for w in windows[r['source']])
+            if role in ref['roles'] and not any(any(actor in m['actors'] for m in w['moments']) if timed else actor in w['actors']
+                                                for w in scoped):
+                raise ValueError(name+' 的所选秒数里没有补认的'+role+'('+actor+')，选他登记出现的秒数')
     def valid(v):
         # 21 薛甄珠吵架 11-29: one problem per reply let cast, scene_1 and scene_2's backup surface
         # one repair at a time and used up the repairs. Everything checkable is reported together
@@ -588,22 +605,37 @@ def select(browser, data, feedback):
             # added as keys; nothing downstream reads them, and the old message read as satisfied.
             hints=v['cast_hints']={r:hints[r] for r in sorted(roles)}
         looks=getattr(browser,'sequence_cast_looks',None)
-        if looks and len(looks['casts'])==1 and hints!=looks['casts'][0]:
-            # 21 薛甄珠吵架 11-29: with one verified cast the program has already decided it; asking
-            # the model to echo it back spent a repair and carried no choice. Seconds are checked
-            # against that cast below.
-            hints=v['cast_hints']=dict(looks['casts'][0])
+        filled=set()
+        if looks:
+            # Bound roles must follow a verified plan; its null roles may be filled from the picture.
+            fits=[c for c in looks['casts'] if all(a is None or hints.get(r)==a for r,a in c.items())]
+            if len(looks['casts'])==1 and not fits:
+                # 21 薛甄珠吵架 11-29: with one verified cast the program has already decided the bound
+                # roles; asking the model to echo them back spent a repair and carried no choice.
+                fits=looks['casts']
+                hints=v['cast_hints']={r:(a if a is not None else hints.get(r)) for r,a in looks['casts'][0].items()}
+            if fits:
+                base=fits[0]
+                for r,a in base.items():
+                    if a is None and hints.get(r) is not None:
+                        if not isinstance(hints[r],str) or hints[r] not in data.get('characters',{}):
+                            problems.append('补认的'+r+'只能填素材库登记的演员编号或null：'+str(hints[r]))
+                            hints[r]=None
+                        else:filled.add(r)
+            else:
+                problems.append('cast_hints里已绑定的角色须沿用visual_cast_options.casts之一，null的角色可补认：'+str(looks['casts']))
         assigned=[a for a in hints.values() if a is not None]
         if len(assigned)!=len(set(assigned)):problems.append('different recurring roles cannot share one actor')
-        elif looks and (any(len(set(g)&set(assigned))>1 for g in looks['lookalikes']) or hints not in looks['casts']):
-            problems.append('cast_hints须原样等于visual_cast_options.casts之一（null保持null）：'+str(looks['casts']))
+        elif looks and any(len(set(g)&set(assigned))>1 for g in looks['lookalikes']):
+            problems.append('cast_hints里的演员外观无法区分（lookalikes同组）：'+str(assigned))
+        strict={r:(None if r in filled else a) for r,a in hints.items()}
         for i,(ref,row) in enumerate(zip(refs,rows)):
             for label,r in (('',row),('backup',row.get('backup'))):
-                if (i,label) in shaped:note(check_performance,ref,r,hints,ref['scene_id']+(' 的backup' if label else ''))
+                if (i,label) in shaped:note(check_performance,ref,r,hints,ref['scene_id']+(' 的backup' if label else ''),filled)
             if row.get('backup') is None and (i,'') in shaped:
                 spare=[sid for sid in offered[ref['scene_id']] if sid!=row['source'] and all(
                     a is None or role not in ref['roles'] or a in pool[sid].get('characters',[]) for role,a in hints.items())
-                    and supports_performance(windows[sid],ref,hints)]
+                    and supports_performance(windows[sid],ref,strict)]
                 if spare:problems.append(ref['scene_id']+' 还有能演这套cast的候选'+str(spare)+'，backup须从中选一个（没有时才填null）')
         if problems:
             raise ValueError('须同时修正以下全部问题，scenes仍须全部'+str(len(refs))+'场：'+'；'.join(dict.fromkeys(problems)))
@@ -819,11 +851,20 @@ def review_sequence(browser, rows, refs, index, hints, appearances):
         '返回 {"scenes":[{"reference":"参考ID","ok":true,"reason":"可见依据或缺口","people":[{"role":"参考角色","actor":"演员ID","clip":"标签","at_s":1,"evidence":"外观及动作"}],'
         '"exchanges":[{"speaker":"演员ID","listener":"演员ID","clip":"标签","at_s":1,"evidence":"可见交流"}]}],"joins":[{"to":"下一段参考ID","ok":true,"evidence":"两段具体交接"}]}。\n'
         +json.dumps(dict(reference=contracts,cast=hints,appearance={c:appearances.get(c,'') for c in hints.values() if c},clips=clips),ensure_ascii=False))
+    if any(a is None for a in hints.values()):
+        # 21 薛甄珠吵架 11-29: "null" was read as "this role was cut" and the unit passed without it.
+        prompt=prompt.replace('\n',('cast里值为null的角色还没定演员，不是被删掉：在保留画面里为他认出一名其他角色之外的可辨演员，'
+                                    '填进people，演员ID用登记编号或自取全片一致的ID；画面里确实没有时写ok=false并说明缺谁。\n'),1)
     report=browser.d.call('material_scene_sequence_join_'+str(index),prompt,valid,str(output))
     problems=check_performances(report,refs,clips,hints)
     problems.extend(str(c['evidence']) for c in report['joins'] if not c['ok'])
     write_json(folder/'review.json',dict(report,clips=clips,problems=problems))
     if problems:raise PictureMismatch(problems,report,clips,output)
+    # A role left null is cast by whoever the review found playing it, when that is a library code.
+    for scene in report['scenes']:
+        for person in scene.get('people',[]):
+            if hints.get(person.get('role'),0) is None and person.get('actor') in appearances:
+                hints[person['role']]=person['actor']
     for scene,row in zip(report['scenes'],rows):
         row['performance_review']=dict(scene, clips={k:v for k,v in clips.items() if v['reference']==row['reference']})
     return report['joins']
