@@ -149,6 +149,27 @@ class ExperienceTest(unittest.TestCase):
         self.assertEqual(experience.context(s, 'scene', '到门口问人')['cases'], [])
         self.assertEqual(experience.context(s, 'dialogue', '交易')['cases'], [])
 
+    def test_scene_case_matches_story_even_when_the_short_goal_omits_its_cue(self):
+        self.publish(
+            {
+                'id': 'transaction',
+                'kind': 'case',
+                'stage': 'scene',
+                'cues': ['交易'],
+                'text': '双方关系须可辨',
+            }
+        )
+        with Session(self.root / 'run') as session:
+            with session.db:
+                session.put('experience', self.snap())
+                session.put('reference_views', ['viewed'])
+            ctx = Tools(session).call(
+                'story',
+                {'card': '两人原本在做交易。', 'main_goal': '从接近到相互敌视。'},
+            )['decision_context']
+            self.assertEqual(len(ctx['cases']), 1)
+            self.assertEqual(ctx['goal'], '从接近到相互敌视。')
+
     def test_audition_uses_only_silent_requested_frames(self):
         source = self.root / 'fixture.mp4'
         subprocess.run(

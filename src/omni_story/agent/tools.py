@@ -256,8 +256,11 @@ class Tools:
         snap = self.s.get('experience')
         if not snap:
             return {}
-        goal = self.s.get('main_goal') or self.s.get('story') or ''
-        hints = experience.context(snap, stage, goal)
+        card = self.s.get('story') or ''
+        goal = self.s.get('main_goal') or card
+        # A short editorial goal may omit the interaction that makes a case relevant.
+        cues = goal if goal == card else goal + '\n' + card
+        hints = experience.context(snap, stage, cues)
         refs = [c['ref'] for c in hints['cases']]
         if hints.get('skill'):
             refs.append(hints['skill']['ref'])
