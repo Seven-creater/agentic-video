@@ -170,6 +170,30 @@ class ExperienceTest(unittest.TestCase):
             self.assertEqual(len(ctx['cases']), 1)
             self.assertEqual(ctx['goal'], '从接近到相互敌视。')
 
+    def test_redub_retrieval_uses_the_scene_brief_on_resume(self):
+        self.publish(
+            {
+                'id': 'prop',
+                'kind': 'case',
+                'stage': 'scene',
+                'cues': ['物证'],
+                'text': '原故事的物证',
+            }
+        )
+        brief = {'place': '摊位', 'performers': '固定两人', 'interaction': '轮流交谈'}
+        with Session(self.root / 'run') as session:
+            with session.db:
+                session.put('experience', self.snap())
+                session.put('reference_views', ['viewed'])
+            Tools(session).call(
+                'story', {'card': '顾客找到物证', 'selection_brief': brief}
+            )
+        with Session(self.root / 'run') as session:
+            ctx = Tools(session).call('state', {})['decision_context']
+            self.assertEqual(ctx['selection_brief'], brief)
+            self.assertEqual(ctx['cases'], [])
+            self.assertNotIn('物证', ctx['goal'])
+
     def test_audition_uses_only_silent_requested_frames(self):
         source = self.root / 'fixture.mp4'
         subprocess.run(

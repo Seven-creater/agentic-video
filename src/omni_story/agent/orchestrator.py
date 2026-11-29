@@ -20,7 +20,7 @@ from .session import Session
 EDITOR = """你是负责交付成片的动画剪辑师。用 film 工具从原始参考的故事、角色关系、对白递进出发，
 在吉伊卡哇库中选表演，改写为画面中真实能演出的完整中文对白短片。保住参考里的开场、冲突升级、转折和结尾。
 可以更换道具和场所。核心对话处让观众看清提问者与接话者。你拥有剪辑权，自行搜、看、比较。
-首先 state 查看已完成工作，reference 获取实际片长和对白，再用 look 分段覆盖原参考的开场、中段和结尾，实际看完参考影像。写 story 时给出 main_goal 和 flexible。阅读返回的决策上下文再 search；查看 scene 时注意已核实的段内区间。选场和选说话段时按关联 Skill 调工具；audition 可以静音试剪，decide 保存选择、反对证据及未决问题，换会话先看 state 再继续。
+首先 state 查看已完成工作，reference 获取实际片长和对白，再用 look 分段覆盖原参考的开场、中段和结尾，实际看完参考影像。写 story 时给出 main_goal 和 flexible。重新配音的对话片另交 selection_brief（place 只给场所通称、performers 只给角色身份、interaction 给说听轮次及位置）。按该需求寻找表演，原台词与情绪可改变。先确认整场说话和接话的是哪两人，再锁定镜头。阅读返回的决策上下文再 search；查看 scene 时注意已核实的段内区间。选场和选说话段时按关联 Skill 调工具；audition 可以静音试剪，decide 保存选择、反对证据及未决问题，换会话先看 state 再继续。
 
 scene 给出实际可用镜头；look 可以看具体镜头。选定固定演员，观察能否取到该演员独立清晰原声，否则选择适合的预设。
 找到可用场景就用 lines 分几次按行号保存台词与剪点，可以先存开场和选角再继续查素材。用 edit 可整体替换，dub 后按真实音长检查镜头够不够，再 preview、用 look 复看当前预览、跨场换对手或连续反应镜时，用 review_cast 按句看人物和对手；用 recut 按句号只换画面，必要时调 offsets 避免同一动作重播，改剪后复核当前预览，再 finish。
@@ -170,6 +170,11 @@ def run_editor(session, manifest, editor_lock):
             '可用 scene 取短编号；用 lines 每次存几句，先定开场再接后半段，最后 dub、preview、look、finish。'
             '前次剪辑师的工作笔记：' + json.dumps(comments, ensure_ascii=False)
         )
+    if session.get('redub_clock'):
+        prompt += (
+            ' 本片配音已固定，state 中有逐句时钟。用 story 填 selection_brief，按场所和固定演员搜原片；'
+            '看 scene、audition 后用 lock_redub 逐句排画，再 preview、look、finish。'
+        )
     resume = ['--session', sid] if sid else []
     with log.open('wb') as stream:
         child = subprocess.Popen(
@@ -236,10 +241,14 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for flag in ('run', 'reference', 'library', 'server'):
         p.add_argument('--' + flag, required=True, type=Path)
+    p.add_argument('--fixed-audio', type=Path)
+    p.add_argument('--audio-clock', type=Path)
     p.add_argument('--experience-store', type=Path)
     p.add_argument('--memory', action=argparse.BooleanOptionalAction, default=None)
     p.add_argument('--skill-track', choices=('baseline', 'stable', 'candidate'))
     a = p.parse_args()
+    if bool(a.fixed_audio) != bool(a.audio_clock):
+        p.error('--fixed-audio 和 --audio-clock 须一并指定')
     with (
         Session(a.run) as session,
         session.lock('editor', blocking=False) as editor_lock,
@@ -253,6 +262,12 @@ def main():
             memory=a.memory,
             skill_track=a.skill_track,
         )
+        if a.fixed_audio:
+            from .redub import bind_recording
+
+            bind_recording(
+                session, json.loads(a.audio_clock.read_text()), a.fixed_audio.resolve()
+            )
         for _ in range(3):
             if session.get('final'):
                 break

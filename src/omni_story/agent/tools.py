@@ -54,7 +54,21 @@ SPECS = {
     ),
     'story': (
         '记录你从原片看出的角色、对白作用、事件递进、要保留的结尾。',
-        {'card': STRING, 'main_goal': STRING, 'flexible': STRINGS},
+        {
+            'card': STRING,
+            'main_goal': STRING,
+            'flexible': STRINGS,
+            'selection_brief': {
+                'type': 'object',
+                'properties': {
+                    'place': STRING,
+                    'performers': STRING,
+                    'interaction': STRING,
+                },
+                'required': ['place', 'performers', 'interaction'],
+                'additionalProperties': False,
+            },
+        },
         ['card'],
     ),
     'decide': (
@@ -108,6 +122,32 @@ SPECS = {
         '分段保存台词和剪点。start 为一开始的行号，同一行号重放只覆盖对应行。已有 cast 可省略，首次可填 cast 和前几句。返回下一行号。',
         {'start': {'type': 'integer'}, 'cast': CAST, 'lines': LINES},
         ['start', 'lines'],
+    ),
+    'lock_redub': (
+        '在已绑定的配音时钟上锁定演员和画面。每句一个数组，按录音次序。每刀写shot、段内offset、focus。最后一刀可省frames，自动用该句的剩余帧。',
+        {
+            'cast': {'type': 'object', 'additionalProperties': STRING},
+            'lines': {
+                'type': 'array',
+                'items': {
+                    'type': 'array',
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'shot': STRING,
+                            'focus': STRING,
+                            'offset': NUMBER,
+                            'frames': {'type': 'integer'},
+                        },
+                        'required': ['shot', 'focus'],
+                    },
+                },
+            },
+            'reason': STRING,
+            'gap': STRING,
+            'evidence': STRINGS,
+        },
+        ['cast', 'lines', 'reason', 'gap'],
     ),
     'recut': (
         '按句号只换画面，自动保留配音、对白和选角。一次可改不相邻的句子。offsets 和 focus 与 edit 相同。',
@@ -233,12 +273,14 @@ class Tools:
             'preview',
             'final',
         ]
+        if self.s.get('redub_clock'):
+            keys.extend(['redub_clock', 'redub_cast', 'redub_timeline'])
         explored = self.s.db.execute(
             "SELECT args FROM events WHERE tool='scene' AND status='done' ORDER BY id"
         ).fetchall()
         return {
             **{k: self.s.get(k) for k in keys},
-            'dubbed': bool(self.s.get('speech')),
+            'dubbed': bool(self.s.get('speech') or self.s.get('redub_clock')),
             'recent': self.s.recent(),
             'decision_context': self._context(
                 'dialogue' if self.s.get('edit') else 'scene'
@@ -260,6 +302,12 @@ class Tools:
         goal = self.s.get('main_goal') or card
         # A short editorial goal may omit the interaction that makes a case relevant.
         cues = goal if goal == card else goal + '\n' + card
+        brief = self.s.get('selection_brief')
+        if brief:
+            goal = '；'.join(
+                brief[key] for key in ('place', 'performers', 'interaction')
+            )
+            cues = goal
         hints = experience.context(snap, stage, cues)
         refs = [c['ref'] for c in hints['cases']]
         if hints.get('skill'):
@@ -268,7 +316,8 @@ class Tools:
         return {
             'stage': stage,
             'goal': goal[:360],
-            'flexible': self.s.get('flexible', []),
+            'flexible': self.s.get('flexible', []) if not brief else [],
+            **({'selection_brief': brief} if brief else {}),
             **hints,
         }
 
@@ -454,7 +503,7 @@ class Tools:
                 self.s.put('reference_views', reference_views + [item['id']])
         return result
 
-    def do_story(self, card, main_goal=None, flexible=None):
+    def do_story(self, card, main_goal=None, flexible=None, selection_brief=None):
         if not str(card).strip():
             raise ValueError('故事卡为空')
         views = self.s.get('reference_views', [])
@@ -472,6 +521,18 @@ class Tools:
             or any(not isinstance(x, str) or not 0 < len(x) <= 160 for x in flexible)
         ):
             raise ValueError('flexible 请列出可替代的动作或道具')
+        if selection_brief is not None:
+            fields = ('place', 'performers', 'interaction')
+            if not isinstance(selection_brief, dict) or set(selection_brief) != set(
+                fields
+            ):
+                raise ValueError('重新配音的选材需求须给出场所、演员、互动三个字段')
+            if any(
+                not isinstance(v, str) or not 0 < len(v.strip()) <= 200
+                for v in selection_brief.values()
+            ):
+                raise ValueError('每项选材需求须为 1 至 200 字')
+        self.s.put('selection_brief', selection_brief)
         self.s.put('main_goal', main_goal)
         self.s.put('flexible', flexible or [])
         self.s.put('story_evidence', views)
@@ -510,6 +571,31 @@ class Tools:
         if not path.is_file():
             raise ValueError('该次运行中没有此观察记录')
         return json.loads(path.read_text())
+
+    def do_lock_redub(self, cast, lines, reason, gap, evidence=None):
+        from .redub import resolve_timeline
+
+        clock = self.s.get('redub_clock')
+        if not clock:
+            raise ValueError('请先绑定固定配音及其逐句帧数')
+        rows = self.s.db.execute(
+            "SELECT result FROM events WHERE tool='scene' AND status='done'"
+        )
+        shots = {c['shot']: c for (data,) in rows for c in json.loads(data)['shots']}
+        timeline = resolve_timeline(
+            {'cast': cast, 'lines': lines}, clock['lines'], shots
+        )
+        if self.s.get('redub_timeline'):
+            if (
+                self.s.get('redub_timeline') == timeline
+                and self.s.get('redub_cast') == cast
+            ):
+                return {'saved': True, 'frames': timeline[-1]['end_frame']}
+            raise ValueError('这份配音已有锁定时间线')
+        self.do_decide('scene', str(cast), reason, pending=gap, evidence=evidence)
+        self.s.put('redub_cast', cast)
+        self.s.put('redub_timeline', timeline)
+        return {'saved': True, 'frames': timeline[-1]['end_frame']}
 
     def do_lines(self, start, lines, cast=None):
         previous = self.s.get('edit') or {'cast': {}, 'lines': []}
@@ -570,6 +656,8 @@ class Tools:
         return {'saved_lines': sorted(changed), 'dubbed': bool(speech)}
 
     def do_edit(self, cast, lines):
+        if self.s.get('redub_clock'):
+            raise ValueError('当前配音已固定，请用 lock_redub 按句选择画面')
         if not self.s.get('story_evidence'):
             raise ValueError(
                 '请用 look 观看原参考影像，再调用 story 记录有画面依据的故事卡；之前的检索结果可以沿用。'
@@ -683,6 +771,12 @@ class Tools:
         return edit, {key: self.footage.shot(key) for key in ids}
 
     def do_dub(self):
+        clock = self.s.get('redub_clock')
+        if clock:
+            return [
+                {'line': row['line'], 'seconds': row['frames'] / 30}
+                for row in clock['lines']
+            ]
         speech = self.s.get('speech')
         if not speech:
             speech = media.dub_lines(self.s.root, *self._inputs())
@@ -693,6 +787,12 @@ class Tools:
         ]
 
     def do_preview(self):
+        if self.s.get('redub_clock'):
+            from .redub import render_locked
+
+            result = render_locked(self.s, self.footage)
+            self.s.put('preview', result)
+            return result
         if not self.s.get('speech'):
             raise ValueError('先调用 dub，确认真实配音时长')
         edit, shots = self._inputs()
