@@ -371,6 +371,63 @@ def checked_picture(raw, clock, evidence, action_limits):
     return {"cuts": out, "decisions": rows}
 
 
+def choose_legal_windows(model, group, evidence, cast, action_limits, prefix):
+    from .dialogue_edit import free_windows
+
+    windows = {}
+    for shot, record in evidence.items():
+        source, start = action_limits["origins"][shot]
+        reserved = [(a, b) for sha, a, b in action_limits["protected"] if sha == source]
+        for left, right in free_windows(start, start + record["frames"], reserved):
+            if right - left < 6:
+                continue
+            key = f"{shot}@{left - start}"
+            windows[key] = {
+                "shot": shot,
+                "offset": left - start,
+                "available": right - left,
+            }
+
+    def validate(v):
+        rows = []
+        if [r["id"] for r in v["turns"]] != [r["id"] for r in group]:
+            raise ValueError("按原组全部发言选择")
+        for row, cue in zip(v["turns"], group, strict=True):
+            keys = row["windows"]
+            if (
+                not keys
+                or any(k not in windows for k in keys)
+                or len(set(keys)) != len(keys)
+            ):
+                raise ValueError("每个发言给出几个不同的真实窗口编号，按优先级排序")
+            use = []
+            for k in keys:
+                use.append(windows[k])
+                if sum(t["available"] for t in use) >= cue["frames"]:
+                    break
+            if sum(t["available"] for t in use) < cue["frames"]:
+                raise ValueError(f"发言 {cue['id']} 备选总长不足，请多给一个同角色窗口")
+            rows.append({"id": cue["id"], "why": row["why"], "use": use})
+        return rows
+
+    return model.ask(
+        "rank-usable-dialogue-windows",
+        "为每次锁定对白从给出的可用镜头窗口选画面。每句按优先级给3至5个不同窗口，程序按发言时长从前往后取足。稳定的两人对谈可复用；不要把无关角色放进这场。"
+        "从对戏、说者、听者表情出发。返回turns，每项id、windows（按优先级排序的窗口编号字符串）、why（一句简短画面理由）。",
+        {
+            "cast": cast,
+            "turns": [[c["id"], c["role"], c["text"], c["frames"]] for c in group],
+            "windows": {
+                k: [t["available"], evidence[t["shot"]]["action"]]
+                for k, t in windows.items()
+            },
+            "previous": [[r["id"], [x["shot"] for x in r["use"]]] for r in prefix],
+        },
+        validate,
+        budget=1800,
+    )
+
+
 def choose_picture(root, model, clock, evidence, cast, action_limits, prior=None):
     windows = {k: [v["frames"], v["action"]] for k, v in evidence.items()}
     views = {v["receipt"]: v["observation"] for v in evidence.values()}
@@ -441,15 +498,22 @@ def choose_picture(root, model, clock, evidence, cast, action_limits, prior=None
             "frozen_turns": inputs["frozen_turns"][start : start + 4],
             "previous_cuts": prefix,
         }
-        rows.extend(
-            model.ask(
+        try:
+            batch = model.ask(
                 "cut-reference-group",
                 task + "本次只剪列出的这组。每个理由用一句短语。",
                 block_input,
                 verify_group,
                 budget=3000,
             )
-        )
+        except ValueError:
+            # A syntactically valid proposal may still replay an action or run over a source.
+            # Offer ranked, pre-trimmed windows and verify the combined physical timeline again.
+            batch = choose_legal_windows(
+                model, group, evidence, cast, action_limits, prefix
+            )
+            verify_group({"turns": batch})
+        rows.extend(batch)
     return checked_picture({"turns": rows}, clock, evidence, action_limits)
 
 

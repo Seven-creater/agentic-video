@@ -122,3 +122,27 @@ def test_edit_groups_receive_previous_picks_and_keep_all_locked_turns(tmp_path):
         ([9, 10], list(range(1, 9))),
     ]
     assert len(plan["cuts"]) == 10
+
+
+def test_fallback_only_offers_source_windows_outside_protected_actions():
+    from omni_story.agent.reference_scene import choose_legal_windows
+
+    group = [{"id": 7, "role": "甲", "text": "怎么回事", "frames": 10}]
+    evidence = {
+        k: {"frames": 12, "action": "同一人回头"}
+        for k in ("window", "alias", "reverse")
+    }
+    limits = {
+        "origins": {"window": ["A", 0], "alias": ["A", 1], "reverse": ["B", 0]},
+        "protected": [["A", 4, 10]],
+    }
+
+    class Model:
+        def ask(self, stage, task, inputs, validate, budget):
+            assert list(inputs["windows"]) == ["reverse@0"]
+            return validate(
+                {"turns": [{"id": 7, "windows": ["reverse@0"], "why": "听者"}]}
+            )
+
+    rows = choose_legal_windows(Model(), group, evidence, {"甲": "长发"}, limits, [])
+    assert rows[0]["use"] == [{"shot": "reverse", "offset": 0, "available": 12}]
