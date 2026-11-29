@@ -9,7 +9,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from performance_evidence import recover_samples, trace, visible_run
+from performance_evidence import cited_shots, recover_samples, trace, visible_run
 from render_frozen_dialogue import native_asset, render
 
 from omni_story.agent.footage import Footage
@@ -303,6 +303,22 @@ def prepare(directory, output, server, cache, manifest):
     )
 
 
+def audit_choices(output):
+    catalog = read(output / "pool.json")
+    rows = []
+    for f in sorted((output / "decisions").glob("*/accepted.json")):
+        choice = read(f)
+        if not isinstance(choice, dict) or "id" not in choice or "why" not in choice:
+            continue
+        message = read(f.with_name("input.json"))[0]["content"]
+        inputs = json.loads(message.split("\n", 1)[1])
+        plans = inputs.get("plans", inputs.get("verified_options", {}))
+        if choice["id"] in plans:
+            row = cited_shots(str(choice["why"]), plans[choice["id"]], catalog)
+            rows.append(dict(stage=f.parent.name, id=choice["id"], **row))
+    write_json(output / "decision-audit.json", rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for k in ("case-dir", "output", "manifest", "cache", "server"):
@@ -359,6 +375,7 @@ def main():
         review_timeline(
             args.case_dir, args.output, manifest, args.server, args.cache, indices
         )
+        audit_choices(args.output)
 
 
 def expand_windows(directory, output, server, cache, manifest, phase_id, need):

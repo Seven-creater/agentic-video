@@ -233,3 +233,20 @@ def disjoint_windows(first, again, frames, fps=30):
         (max(0, t - fps // 2), min(mid, t + fps)),
         (max(mid, u - fps // 2), min(frames, u + fps)),
     ]
+
+
+def cited_shots(explanation, selected, catalog):
+    """Identify catalog IDs named in a rationale but absent from the selected plan."""
+    chosen = {cut["shot"] for cut in selected}
+    named = {
+        k
+        for k in catalog
+        if re.search(
+            r"(?<![\w:])" + re.escape(k) + r"(?![0-9:])", explanation, flags=re.ASCII
+        )
+    }
+    return {
+        "selected": sorted(chosen),
+        "mentioned": sorted(named),
+        "mentioned_but_unused": sorted(named - chosen),
+    }
