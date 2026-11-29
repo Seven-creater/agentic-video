@@ -785,6 +785,10 @@ def finish_recut(session, tools, model, clock, data, sources):
             'cast': data['cast'],
             'lines': chosen['lines'],
             'reason': '按角色近景、单次叙事动作与实际静音复看锁片。',
+            'gap': '静音评审未识别或认错的句号：' + str(chosen['review']['unclear']),
+            'evidence': [
+                o['observation_id'] for o in chosen['review']['observations'][:12]
+            ],
         },
     )
     if session.get('redub_timeline') != chosen['timeline']:

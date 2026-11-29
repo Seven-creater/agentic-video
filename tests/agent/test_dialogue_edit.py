@@ -208,3 +208,78 @@ def test_review_of_rendered_crop_can_reject_a_false_speaker(tmp_path, monkeypatc
     assert result['q']['framing'] == [7, 0, 75]
     assert result['z']['kind'] == 'shared'
     assert result['z']['role'] == '@ensemble'
+
+
+def test_reviewed_timeline_locks_through_the_public_tool(tmp_path, monkeypatch):
+    from omni_story.agent import dialogue_edit as editor
+    from omni_story.agent import redub
+    from omni_story.agent.session import Session
+    from omni_story.agent.tools import Tools
+    from omni_story.library.media import sha256_file
+
+    clock = {
+        'lines': [
+            {'line': 1, 'role': '甲', 'frames': 12},
+            {'line': 2, 'role': '乙', 'frames': 12},
+        ]
+    }
+    recording = [[1, '甲', '一句', 12], [2, '乙', '二句', 12]]
+    cards = {
+        key: {
+            'kind': 'portrait',
+            'role': r,
+            'shot': key,
+            'start': 0,
+            'end': 30,
+            'framing': [0, 0, 100],
+        }
+        for key, r in [('a', '甲'), ('b', '乙')]
+    }
+    shots = {key: {'shot': key, 'seconds': 1} for key in cards}
+    cast = {'甲': '长发', '乙': '眼镜'}
+    film = tmp_path / 'clip.mp4'
+    film.write_bytes(b'rendered-artifact')
+    sha = sha256_file(film)
+    ref = 'a' * 64
+    review = {
+        'unclear': [],
+        'source_sha256': sha,
+        'matches': 2,
+        'core_matches': 2,
+        'clear_switches': 1,
+        'observations': [{'observation_id': ref}],
+    }
+    monkeypatch.setattr(editor, 'picture_options', lambda *a: cards)
+    monkeypatch.setattr(editor, 'check_portrait_framing', lambda *a: cards)
+    monkeypatch.setattr(editor, 'select_exchange', lambda *a: [1, 2])
+    monkeypatch.setattr(editor, 'plan_turns', lambda *a, **kw: {'1': ['a'], '2': ['b']})
+    monkeypatch.setattr(
+        redub,
+        'render_locked',
+        lambda *a, **kw: {
+            'path': str(film),
+            'sha256': sha,
+            'preview_sha256': sha,
+            'full_decode': True,
+        },
+    )
+    monkeypatch.setattr(editor, 'silent_review', lambda *a: review)
+    with Session(tmp_path / 'run') as session:
+        with session.db:
+            session.put('redub_clock', clock)
+        session.call('scene', {}, lambda: {'shots': list(shots.values())})
+        obs = session.root / 'vision' / ref
+        obs.mkdir(parents=True)
+        (obs / 'received.json').write_text('{}')
+        tools = Tools(session)
+        tools.footage = shots
+        editor.finish_recut(
+            session,
+            tools,
+            None,
+            clock,
+            {'cast': cast, 'previous_sha': 'previous', 'recording': recording},
+            shots,
+        )
+        assert session.get('decisions')['scene']['evidence'] == [ref]
+        assert tools.call('finish', {'reason': '看过实际导出'})['sha256'] == sha
