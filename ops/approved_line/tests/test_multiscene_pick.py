@@ -716,24 +716,24 @@ def test_a_null_role_is_cast_from_people_in_the_picked_seconds(tmp_path,monkeypa
     # review found it missing in every unit. The pick now fills it with someone present (user 11-29).
     from omni_story.library.material_browser import MaterialBrowser
     from omni_story.library import scene_pick
-    refs=[dict(scene_id='a',roles=['X','Y'],line_ids=[1],turns=[dict(role='Y',addressee_roles=['X'])])]
+    refs=[dict(scene_id='a',roles=['X','Y'],line_ids=[1],turns=[dict(role='Y',addressee_roles=['X'])]),dict(scene_id='b',roles=['X'],line_ids=[])]
     data=dict(characters={'C1':{'appearance':'red','entity_id':'e1'},'C2':{'appearance':'blue','entity_id':'e2'}},
-              scenes={s:dict(record=s,window_ids=[s],characters=['C1','C2'],source_start_s=0,source_end_s=4) for s in ('s1','s2')})
+              scenes={s:dict(record=s,window_ids=[s],characters=['C1','C2'],source_start_s=0,source_end_s=4) for s in ('s1','s2','s3','s4')})
     roles=[dict(role_id='A',entity_id='e1',identity_confirmed=True),dict(role_id='B',entity_id='e2',identity_confirmed=True)]
     apart=dict(roles=roles,events=[dict(local_start_s=0,local_end_s=2,role_ids=['A'],actor_id='A'),
                                    dict(local_start_s=2,local_end_s=4,role_ids=['B'],actor_id='B')])
     monkeypatch.setattr(multiscene_pick,'visual_cast_options',lambda *a:dict(casts=[{'X':'C1','Y':None}],lookalikes=[]))
     errors=[]
     def call(stage,prompt,valid,*args):
-        if 'page' in stage:return valid(dict(options={'a':['s1','s2']}))
+        if 'page' in stage:return valid(dict(options={'a':['s1','s2'],'b':['s3','s4']}))
         assert '须补认' in prompt
-        row=lambda s,a,b:dict(reference='a',source=s,entry='in',exit='out',transition='t',takes=[dict(window=s,start_s=a,end_s=b)])
+        row=lambda s,a,b,ref='a':dict(reference=ref,source=s,entry='in',exit='out',transition='t',takes=[dict(window=s,start_s=a,end_s=b)])
         with pytest.raises(ValueError) as err:
-            valid(dict(cast_hints={'X':'C1','Y':'C2'},scenes=[dict(row('s1',0,2),backup=row('s2',0,4))]))
+            valid(dict(cast_hints={'X':'C1','Y':'C2'},scenes=[dict(row('s1',0,2),backup=row('s2',0,4)),dict(row('s3',0,2,'b'),backup=row('s4',0,2,'b'))]))
         errors.append(str(err.value))
         with pytest.raises(ValueError):
-            valid(dict(cast_hints={'X':'C1','Y':'C9'},scenes=[dict(row('s1',0,4),backup=row('s2',0,4))]))
-        return valid(dict(cast_hints={'X':'C1','Y':'C2'},scenes=[dict(row('s1',0,4),backup=row('s2',0,4))]))
+            valid(dict(cast_hints={'X':'C1','Y':'C9'},scenes=[dict(row('s1',0,4),backup=row('s2',0,4)),dict(row('s3',0,2,'b'),backup=row('s4',0,2,'b'))]))
+        return valid(dict(cast_hints={'X':'C1','Y':'C2'},scenes=[dict(row('s1',0,4),backup=row('s2',0,4)),dict(row('s3',0,2,'b'),backup=row('s4',0,2,'b'))]))
     browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
         catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in data['scenes']],isolated_page_call=lambda:None,root=tmp_path)
     browser.d.records={s:[{'observation_id':s}] for s in data['scenes']}
