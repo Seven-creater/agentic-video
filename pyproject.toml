@@ -30,6 +30,7 @@ where = ["src"]
 include = ["omni_story*"]
 
 [tool.setuptools.package-data]
+"omni_story.agent" = ["*.mjs"]
 "omni_story.library" = [
     "*.mjs",
     "craft_knowledge/*.md",
