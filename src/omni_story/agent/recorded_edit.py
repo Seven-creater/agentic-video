@@ -482,21 +482,51 @@ def finish_edit(session, tools, model, context, nominees, clock):
         lines=raw_lines,
         evidence=[v['observation_id'] for v in observed.values()],
     )
-    tools.call('lock_redub', lock)
-    preview = tools.call('preview', {})
-    reviews = []
-    for i in range(math.ceil(preview['seconds'] / 50)):
-        reviews.append(
-            tools.call(
-                'look',
-                {
-                    'target': 'preview',
-                    'start': 50 * i,
-                    'end': min(50 * (i + 1), preview['seconds']),
-                    'question': '静音看实际剪好的画面，先描述地点和持续出现的人。谁主动做了什么、谁在回应？写出发生在画面里的可见动作与大致秒数，哪些段落认不出谁在说，哪些要靠声音才能懂。不要补写剧情。',
-                },
-            )
+    # A new multi-voice edit enters the same picture review as a reopened cut.
+    # A session already locked by an earlier version can finish its original edit.
+    if len(roles) > 1 and (
+        not session.get('redub_timeline') or session.get('recut_source')
+    ):
+        from .dialogue_edit import finish_recut, prepare_coverage
+        from .redub import fit_to_recording, resolve_timeline
+
+        rough = resolve_timeline(
+            {
+                'cast': binding['cast'],
+                'lines': fit_to_recording(raw_lines, clock['lines'], shots),
+            },
+            clock['lines'],
+            shots,
         )
+        prepared = prepare_coverage(
+            session,
+            tools,
+            model,
+            clock,
+            binding['cast'],
+            {'cuts': rough, 'sha256': digest([binding['cast'], clock, rough])},
+        )
+        winner = finish_recut(session, tools, model, clock, *prepared)
+        lock['lines'] = winner['lines']
+        preview = winner['preview']
+        reviews = winner['review']['observations']
+    else:
+        tools.call('lock_redub', lock)
+        preview = tools.call('preview', {})
+        reviews = []
+        for i in range(math.ceil(preview['seconds'] / 50)):
+            reviews.append(
+                tools.call(
+                    'look',
+                    {
+                        'target': 'preview',
+                        'silent': True,
+                        'start': 50 * i,
+                        'end': min(50 * (i + 1), preview['seconds']),
+                        'question': '静音看实际剪好的画面，先描述地点和持续出现的人。谁主动做了什么、谁在回应？写出发生在画面里的可见动作与大致秒数，哪些段落认不出谁在说，哪些要靠声音才能懂。不要补写剧情。',
+                    },
+                )
+            )
     write_json(
         root / 'selection.json',
         {
@@ -523,6 +553,11 @@ def main():
     parser.add_argument('--memory-store', type=Path)
     parser.add_argument('--skill-track', default='stable')
     parser.add_argument('--rank-only', action='store_true')
+    parser.add_argument(
+        '--recut-from',
+        type=Path,
+        help='重剪已完成的固定配音会话，沿用其角色、素材场景和逐句录音。',
+    )
     args = parser.parse_args()
     with Session(args.run) as session, session.lock('recorded-edit'):
         manifest = bind(
@@ -559,6 +594,10 @@ def main():
         }
         model = Decisions(session.root, args.server)
         os.environ['Z_AI_API_KEY'] = model.key
+        if args.recut_from:
+            from .dialogue_edit import recut
+
+            return recut(session, tools, model, clock, args.recut_from)
         nominees = rank(model, tools.footage, context)
         if not args.rank_only:
             finish_edit(session, tools, model, context, nominees, clock)

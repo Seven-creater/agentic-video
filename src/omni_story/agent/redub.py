@@ -113,6 +113,20 @@ def fit_to_recording(lines, clock, shots):
     return output
 
 
+def checked_framing(value):
+    """Top-left and size, in percentages of the source image."""
+    if (
+        not isinstance(value, list)
+        or len(value) != 3
+        or any(type(x) is not int for x in value)
+    ):
+        raise ValueError('取景应为 [左,上,尺寸] 的整数百分比')
+    x, y, size = value
+    if not (40 <= size <= 100 and 0 <= x <= 100 - size and 0 <= y <= 100 - size):
+        raise ValueError('取景窗口越过原画边界或放大过多')
+    return value
+
+
 def resolve_timeline(plan, clock, shots, *, all_roles=None):
     cast = plan.get('cast')
     roles = (
@@ -166,6 +180,11 @@ def resolve_timeline(plan, clock, shots, *, all_roles=None):
                     'shot': key,
                     'focus': cut['focus'],
                     'offset': offset,
+                    **(
+                        {'framing': checked_framing(cut['framing'])}
+                        if 'framing' in cut
+                        else {}
+                    ),
                     'frames': n,
                     'start_frame': cursor,
                     'end_frame': cursor + n,
@@ -213,7 +232,7 @@ def bind_recording(session, clock, audio):
         session.put('redub_audio', str(audio.resolve()))
 
 
-def render_locked(session, footage):
+def render_locked(session, footage, *, timeline=None):
     from pathlib import Path
 
     from omni_story.library.media import sha256_file
@@ -222,7 +241,8 @@ def render_locked(session, footage):
     from .session import digest
 
     clock = session.get('redub_clock')
-    timeline = session.get('redub_timeline')
+    if timeline is None:
+        timeline = session.get('redub_timeline')
     if not clock or not timeline:
         raise ValueError('请先在固定录音上锁定画面')
     audio = Path(session.get('redub_audio'))
@@ -246,13 +266,17 @@ def render_locked(session, footage):
         start = shot['start'] + row['offset']
         frames = row['frames']
         dest = folder / f'cut{i}.mp4'
+        crop = ''
+        if 'framing' in row:
+            x, y, size = checked_framing(row['framing'])
+            crop = f'crop=iw*{size}/100:ih*{size}/100:iw*{x}/100:ih*{y}/100,'
         media.ff(
             '-ss',
             f'{start:.7f}',
             '-i',
             shot['source'],
             '-vf',
-            'scale=960:540,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p',
+            crop + 'scale=960:540,setsar=1,setpts=PTS-STARTPTS,fps=30,format=yuv420p',
             '-frames:v',
             frames,
             '-an',

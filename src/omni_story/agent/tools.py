@@ -49,7 +49,13 @@ SPECS = {
     ),
     'look': (
         '用视觉模型观看 reference、preview 或一个完整 shot ID，按段内起止秒提问。一次最多60秒。',
-        {'target': STRING, 'question': STRING, 'start': NUMBER, 'end': NUMBER},
+        {
+            'target': STRING,
+            'question': STRING,
+            'start': NUMBER,
+            'end': NUMBER,
+            'silent': {'type': 'boolean'},
+        },
         ['target', 'question'],
     ),
     'story': (
@@ -148,6 +154,12 @@ SPECS = {
                             'focus': STRING,
                             'position': NUMBER,
                             'anchor': STRING,
+                            'framing': {
+                                'type': 'array',
+                                'items': {'type': 'integer'},
+                                'minItems': 3,
+                                'maxItems': 3,
+                            },
                             'offset': NUMBER,
                             'frames': {'type': 'integer'},
                         },
@@ -476,7 +488,7 @@ class Tools:
         self.s.put('reference', value)
         return value
 
-    def do_look(self, target, question, start=0, end=None):
+    def do_look(self, target, question, start=0, end=None, silent=False):
         if target == 'reference':
             path = Path(self.manifest['reference'])
             offset = 0
@@ -510,6 +522,7 @@ class Tools:
             offset + end,
             question,
             masks,
+            **({'silent': True} if silent else {}),
         )
         views = self.s.get('viewed', [])
         item = {

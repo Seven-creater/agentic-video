@@ -58,7 +58,7 @@ def duration(path):
     )
 
 
-def proxy(source, start, end, dest, masks=(), *, fps=8):
+def proxy(source, start, end, dest, masks=(), *, fps=8, silent=False):
     if not 0 <= start < end or end - start < 0.15:
         raise ValueError('观看起止时间无效')
     # The vision endpoint expects at least a second even for a short reaction.
@@ -76,8 +76,7 @@ def proxy(source, start, end, dest, masks=(), *, fps=8):
         graph,
         '-map',
         '[video]',
-        '-map',
-        '0:a:0?',
+        *(['-an'] if silent else ['-map', '0:a:0?']),
         '-t',
         str(max(1.1, end - start)),
         '-threads',
@@ -115,7 +114,7 @@ def masked_graph(w, h, masks, span):
     )
 
 
-def view(root, config, source, start, end, question, masks=(), *, fps=8):
+def view(root, config, source, start, end, question, masks=(), *, fps=8, silent=False):
     spec = {
         'source': str(source),
         'identity': [source.stat().st_size, source.stat().st_mtime_ns],
@@ -126,6 +125,8 @@ def view(root, config, source, start, end, question, masks=(), *, fps=8):
         'model': 'glm-5.3-flash',
     }
     sampling = {'fps': fps} if fps != 8 else {}
+    if silent:
+        sampling['silent'] = True
     spec.update(sampling)
     folder = root / 'vision' / digest(spec)
     folder.mkdir(parents=True, exist_ok=True)
