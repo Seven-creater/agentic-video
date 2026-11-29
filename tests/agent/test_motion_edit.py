@@ -128,3 +128,33 @@ class MotionEditingTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, '已发送'):
                     model.ask('rank', '选择', {}, dict)
             self.assertEqual(post.call_count, 1)
+
+    def test_motion_reads_native_source_and_shares_an_identical_physical_view(self):
+        from omni_story.agent.session import Session
+        from omni_story.agent.tools import Tools
+
+        with TemporaryDirectory() as tmp, Session(tmp) as session:
+            tools = Tools(session)
+            tools.config = {}
+
+            class FakeFootage:
+                def shot(self, key):
+                    return {
+                        'source': str(Path(tmp) / 'clip.mp4'),
+                        'start': 7.0,
+                        'seconds': 2.0,
+                        'masks': [{'x': 0.0, 'y': 0.5, 'w': 1.0, 'h': 0.5}],
+                    }
+
+            tools.footage = FakeFootage()
+            reply = {
+                'observation': '{"pose":"台边","changes":[]}',
+                'observation_id': 'receipt',
+            }
+            with patch('omni_story.agent.media.view', return_value=reply) as view:
+                rows = tools.call('inspect_motion', {'shots': ['a', 'b']})
+                single = tools.call('inspect_motion', {'shot': 'b'})
+            self.assertEqual(view.call_count, 1)
+            self.assertEqual(len(view.call_args.args), 6)
+            self.assertEqual(rows['a']['proxy'], 'source')
+            self.assertEqual(single, rows['b'])

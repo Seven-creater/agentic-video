@@ -344,10 +344,8 @@ def finish_edit(session, tools, model, context, nominees, clock):
             + ([extra['neighbor_shot']] if extra['neighbor_shot'] else [])
         )
     )
-    observed = {}
-    for shot in inspect:
-        item = tools.call('inspect_motion', {'shot': shot})
-        observed[shot] = item
+    observed = tools.call('inspect_motion', {'shots': inspect})
+    for shot, item in observed.items():
         shots[shot]['marks'] = item['marks']
     # Short labels keep long observation hashes out of the model's edit table.
     labels = {}

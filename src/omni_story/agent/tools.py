@@ -120,8 +120,8 @@ SPECS = {
     ),
     'inspect_motion': (
         '从段头复看真实动作，返回可在锁片时引用的起止帧和可复用姿态。',
-        {'shot': STRING},
-        ['shot'],
+        {'shot': STRING, 'shots': STRINGS},
+        [],
     ),
     'edit': (
         '保存或整体替换剪辑。cast 每个角色填 role、actor（场内人物编号或具体外观）、voice（Ethan/Moon/Kai/Cherry/Serena）。若找到3~8秒独立原声，sample 填其 shot 编号用于角色音色。lines 依次填 role、中文短台词、shots（一个或多个完整编号，可用听者反应）。每句按配音实际时长平分给所选镜头，短镜头尾帧延续。可用 offsets 为各镜头选段内入点秒数，默认零。可用 focus 逐镜注明预期画面主体，填已选角色名或 @action（物件、环境等动作）。',
@@ -569,41 +569,67 @@ class Tools:
     def do_neighbors(self, scene_id):
         return self.footage.neighbors(scene_id)
 
-    def do_inspect_motion(self, shot):
+    def do_inspect_motion(self, shot=None, shots=None):
+        from concurrent.futures import ThreadPoolExecutor
+
         from omni_story.library.contracts import parse_model_json
 
         from .redub import motion_marks
 
+        if (shot is None) == (shots is None):
+            raise ValueError('请指定一个 shot 或一个 shots 数组')
+        keys = [shot] if shot is not None else shots
+        if (
+            not isinstance(keys, list)
+            or not 1 <= len(keys) <= 12
+            or any(not isinstance(key, str) for key in keys)
+        ):
+            raise ValueError('一次选择 1 到 12 个镜头')
+        keys = list(dict.fromkeys(keys))
         saved = self.s.get('motion', {})
-        if shot in saved:
-            return saved[shot]
-        source = self.footage.shot(shot)
-        length = min(60.0, source['seconds'])
-        result = self.do_look(
-            shot,
-            '静音逐帧观察，时间从本段起点0秒计算。哪个角色由什么姿势变到什么姿势、有哪些可清楚看见的交流、'
-            '物件或视线变化？可复用的平稳说者/听者姿态单独写在pose。只返回一个JSON对象 '
-            '{"pose":"角色、位置、朝向和稳定姿态","changes":[{"before":0.0,"after":0.6,"what":"具体变化"}]}。'
-            'before是变化尚未发生的最后时刻，after是新姿势首次成立的时刻，单位秒。至多3处变化。'
-            '只报画面内真实发生的动作；镜头切换或静止不算。看不到变化时changes为空数组。',
-            0,
-            length,
+        jobs = {}
+        for key in keys:
+            if saved.get(key, {}).get('proxy') == 'source':
+                continue
+            src = self.footage.shot(key)
+            origin = (src['source'], src['start'], min(60.0, src['seconds']))
+            jobs.setdefault(origin, []).append(key)
+        root, config = self.s.root, self.config
+        question = (
+            '静音看原画。本段时间从0秒开始。先在pose描述地点、背景以及每个角色的相对位置、朝向和手上物品。'
+            '按物件未动、开始移动、到位区分真正发生的动作。如镜头开始时人物已站好或手已举起，只记姿态。'
+            '只报看得清的变化；画面本身的字幕、水印、遮挡、换镜不作为演员动作。'
+            '只返回一个JSON对象 {"pose":"可见姿态和地点","changes":[{"before":0.0,"after":0.6,"what":"谁做了什么"}]}。'
+            'before是动作前最后可辨的时刻，after是动作首次完成的时刻，单位秒。最多三处；无变化时changes为空数组。'
         )
-        item = {'shot': shot, 'observation_id': result['observation_id']}
-        try:
-            data = parse_model_json(result['observation'])
-            item.update(
-                pose=data['pose'],
-                marks=motion_marks(data, length, result['observation_id']),
+
+        def observe(origin):
+            source, start, seconds = origin
+            # Editorial overlays can hide hands or appear to move. The evidence
+            # used to time a cut must come from the unaltered source picture.
+            result = media.view(
+                root, config, Path(source), start, start + seconds, question
             )
-        except (ValueError, KeyError, TypeError):
-            # A valid visual receipt may be prose. Keep it as context without
-            # manufacturing timed anchors or sending the same video again.
-            item.update(
-                pose=result['observation'][:600], marks=[], timing_unavailable=True
-            )
-        self.s.put('motion', {**saved, shot: item})
-        return item
+            item = {'proxy': 'source', 'observation_id': result['observation_id']}
+            try:
+                data = parse_model_json(result['observation'])
+                item.update(
+                    pose=data['pose'],
+                    marks=motion_marks(data, seconds, result['observation_id']),
+                )
+            except (ValueError, KeyError, TypeError):
+                item.update(
+                    pose=result['observation'][:600], marks=[], timing_unavailable=True
+                )
+            return item
+
+        if jobs:
+            with ThreadPoolExecutor(max_workers=min(2, len(jobs))) as pool:
+                for origin, item in zip(jobs, pool.map(observe, jobs)):
+                    for key in jobs[origin]:
+                        saved[key] = {'shot': key, **item}
+            self.s.put('motion', saved)
+        return saved[shot] if shot is not None else {key: saved[key] for key in keys}
 
     def do_search(self, query):
         return self.footage.search(query)
