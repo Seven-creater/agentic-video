@@ -195,9 +195,85 @@ def rank(model, footage, context):
     return picked
 
 
-def finish_edit(session, tools, model, context, nominees, clock):
+def plan_recorded_lines(model, clock, binding, shots, labels, context):
     from .redub import fit_to_recording, resolve_timeline
 
+    roles = list(binding['cast'])
+    focus = {
+        str(i): name
+        for i, name in enumerate(roles + ['@action', '@ensemble', '@setting'], 1)
+    }
+    result = {}
+    for index in range(0, len(clock), 6):
+        pending = clock[index : index + 6]
+        errors = {}
+        for attempt in range(4):
+
+            def validate(value):
+                if not isinstance(value.get('picks'), dict):
+                    raise TypeError('picks 必须是键为句号的对象')
+                return value['picks']
+
+            answers = model.ask(
+                f'line-block-{index + 1}-pass-{attempt + 1}',
+                '为已固定的声音和演员自主剪辑。只提交 slots 中的句号，并为每句挑1至3刀。'
+                '画面主体用 subjects 表中的整数；这个数字表示在画面上看谁，可选听者或物件。'
+                '同一演员的说话近景可复用。给动作台词挑能从头看到变化发生的证据 e 编号，平稳的姿态则用0至100的整数指定段内位置。'
+                '所选镜头总可用帧数必须够该句（30fps）。地点变化需有依据。'
+                '返回 {"picks":{"句号":[["场:镜",主体整数,"e编号"],["场:镜",主体整数,50]]}}。每项只填三个值，勿在值里写说明。'
+                '完整台词表用于理解前后文，但只回 slots 所列的句号。上次已验收的句号无需重报。',
+                {
+                    **context,
+                    'cast': binding,
+                    'subjects': focus,
+                    'previous': list(result.items())[-2:],
+                    'slots': [
+                        [v['line'], v['role'], v.get('text', ''), v['frames']]
+                        for v in pending
+                    ],
+                    'corrections': errors,
+                },
+                validate,
+                budget=4200,
+            )
+            errors = {}
+            for slot in pending:
+                key = str(slot['line'])
+                try:
+                    selected = answers[key]
+                    if not isinstance(selected, list) or not 1 <= len(selected) <= 3:
+                        raise ValueError('每句应有1至3刀')
+                    row = []
+                    for shot, subject, where in selected:
+                        if str(subject) not in focus:
+                            raise ValueError(f'主体须填 {list(focus)} 中的整数')
+                        cut = {'shot': shot, 'focus': focus[str(subject)]}
+                        if isinstance(where, str) and where in labels:
+                            cut['anchor'] = labels[where]
+                        elif type(where) in (int, float):
+                            cut['position'] = where
+                        else:
+                            raise ValueError('请给已看到的 e 编号或 0 至 100 的数字')
+                        row.append(cut)
+                    fitted = fit_to_recording([row], [slot], shots)
+                    resolve_timeline(
+                        {'cast': binding['cast'], 'lines': fitted},
+                        [slot],
+                        shots,
+                        all_roles=roles,
+                    )
+                    result[key] = row
+                except (KeyError, TypeError, ValueError) as exc:
+                    errors[key] = {'why': str(exc)[:250], 'submitted': answers.get(key)}
+            pending = [v for v in pending if str(v['line']) in errors]
+            if not pending:
+                break
+        if pending:
+            raise ValueError('仍有录音槽无法落在真实源区间：' + encode(errors))
+    return [result[str(v['line'])] for v in clock]
+
+
+def finish_edit(session, tools, model, context, nominees, clock):
     root = session.root
     if session.get('final'):
         return tools.call('finish', {'reason': '读取已交付版本'})
@@ -388,57 +464,19 @@ def finish_edit(session, tools, model, context, nominees, clock):
         },
         casting,
     )
-    raw_lines = []
-    focus = roles + ['@action', '@ensemble', '@setting']
-    for index in range(0, len(slot_rows), 24):
-        batch = clock['lines'][index : index + 24]
-
-        def timeline(data, batch=batch):
-            if not isinstance(data['lines'], list) or len(data['lines']) != len(batch):
-                raise ValueError(f'请依次给出{len(batch)}句的选段')
-            picks = []
-            for line in data['lines']:
-                row = []
-                for shot, subject, where in line:
-                    if isinstance(where, str) and where in labels:
-                        row.append(
-                            {'shot': shot, 'focus': subject, 'anchor': labels[where]}
-                        )
-                    else:
-                        row.append({'shot': shot, 'focus': subject, 'position': where})
-                picks.append(row)
-            fitted = fit_to_recording(picks, batch, shots)
-            resolve_timeline(
-                {'cast': binding['cast'], 'lines': fitted},
-                batch,
-                shots,
-                all_roles=roles,
-            )
-            return picks
-
-        picks = model.ask(
-            f'edit-{index + 1}',
-            '你为整条声音轨独立剪画面。逐句结合台词的用途、实际手势和收听关系。'
-            '表演动作必须让观众看到发动和完成：当需要画面中的变化来承载一句，优先引用观察给出的 e 编号（工具保住全动作），'
-            '只要平稳的发言/倾听/环境镜则用数字位置0至100。允许重复同一位说话者的合适近景；收敛到固定演员，可用反打。'
-            '跨场仅在人物和视觉连接充分时采用；演员服装或方位跳变时回主场。勿把第三者错配给说者。'
-            '不强求字面对照。每句1至3刀，所选镜头总帧数要够。本句太短可借听者反应。'
-            '返回 {"lines":[[["场:镜","画面主体","e编号或数字"]],...]}。数字位置不加引号。'
-            '主体必须来自提供的 focus 取值。不输出其它字段。',
-            {
-                'shortlist': sites,
-                'brief': context,
-                'binding': binding,
-                'focus': focus,
-                'inventory': inventory,
-                'evidence': evidence,
-                'previous': raw_lines[-2:],
-                'slots': slot_rows[index : index + 24],
-            },
-            timeline,
-            budget=6500,
-        )
-        raw_lines.extend(picks)
+    raw_lines = plan_recorded_lines(
+        model,
+        clock['lines'],
+        binding,
+        shots,
+        labels,
+        {
+            'brief': context,
+            'all_lines': slot_rows,
+            'inventory': inventory,
+            'evidence': evidence,
+        },
+    )
     lock = dict(
         **binding,
         lines=raw_lines,

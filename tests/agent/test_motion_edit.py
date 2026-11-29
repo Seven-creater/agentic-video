@@ -158,3 +158,29 @@ class MotionEditingTests(unittest.TestCase):
             self.assertEqual(len(view.call_args.args), 6)
             self.assertEqual(rows['a']['proxy'], 'source')
             self.assertEqual(single, rows['b'])
+
+    def test_repair_only_resubmits_failed_audio_slots(self):
+        from omni_story.agent.recorded_edit import plan_recorded_lines
+
+        requests = []
+
+        class Editor:
+            def ask(self, stage, task, inputs, validate, budget):
+                slots = [s[0] for s in inputs['slots']]
+                requests.append(slots)
+                choices = {str(i): [['source', 1, 50]] for i in slots}
+                if len(requests) == 1:
+                    choices['2'] = [['missing', 1, 50]]
+                return validate({'picks': choices})
+
+        rows = [{'line': i, 'role': '旁白', 'frames': 30} for i in (1, 2, 3)]
+        chosen = plan_recorded_lines(
+            Editor(),
+            rows,
+            {'cast': {'旁白': '主持人'}},
+            {'source': {'seconds': 2}},
+            {},
+            {},
+        )
+        self.assertEqual(requests, [[1, 2, 3], [2]])
+        self.assertEqual(len(chosen), 3)
