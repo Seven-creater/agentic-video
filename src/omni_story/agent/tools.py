@@ -124,7 +124,7 @@ SPECS = {
         ['start', 'lines'],
     ),
     'lock_redub': (
-        '在已绑定的配音时钟上锁定演员和画面。每句一个数组，按录音次序。每刀写shot、段内offset、focus。最后一刀可省frames，自动用该句的剩余帧。',
+        '在已绑定的配音时钟上锁定演员和画面。每句一个数组，按录音次序。每刀写shot、段内offset、focus。最后一刀可省frames。也可逐刀只给 shot、focus、position(0至100)，工具在已选镜头内分配帧数。',
         {
             'cast': {'type': 'object', 'additionalProperties': STRING},
             'lines': {
@@ -136,6 +136,7 @@ SPECS = {
                         'properties': {
                             'shot': STRING,
                             'focus': STRING,
+                            'position': NUMBER,
                             'offset': NUMBER,
                             'frames': {'type': 'integer'},
                         },
@@ -573,7 +574,7 @@ class Tools:
         return json.loads(path.read_text())
 
     def do_lock_redub(self, cast, lines, reason, gap, evidence=None):
-        from .redub import resolve_timeline
+        from .redub import fit_to_recording, resolve_timeline
 
         clock = self.s.get('redub_clock')
         if not clock:
@@ -582,6 +583,7 @@ class Tools:
             "SELECT result FROM events WHERE tool='scene' AND status='done'"
         )
         shots = {c['shot']: c for (data,) in rows for c in json.loads(data)['shots']}
+        lines = fit_to_recording(lines, clock['lines'], shots)
         timeline = resolve_timeline(
             {'cast': cast, 'lines': lines}, clock['lines'], shots
         )

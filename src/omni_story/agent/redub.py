@@ -3,6 +3,60 @@
 import math
 
 
+def fit_to_recording(lines, clock, shots):
+    """Place the editor's selected pictures inside each recorded line."""
+    if not isinstance(lines, list) or len(lines) != len(clock):
+        raise ValueError(f'共 {len(clock)} 句，请逐句排画')
+    errors = []
+    output = []
+    for slot, cuts in zip(clock, lines):
+        try:
+            if not isinstance(cuts, list) or not cuts:
+                raise ValueError('缺少画面')
+            if not any('position' in item for item in cuts):
+                output.append(cuts)
+                continue
+            sizes = []
+            for item in cuts:
+                if (
+                    set(item) != {'shot', 'focus', 'position'}
+                    or item['shot'] not in shots
+                ):
+                    raise ValueError('相对选段须填已查过的 shot、focus、position')
+                pos = item['position']
+                if type(pos) not in (int, float) or not 0 <= pos <= 100:
+                    raise ValueError('position 范围为 0 至 100')
+                sizes.append(math.floor(shots[item['shot']]['seconds'] * 30 + 1e-6))
+            if (
+                sum(sizes) < slot['frames']
+                or len(sizes) > slot['frames']
+                or min(sizes) < 1
+            ):
+                raise ValueError(
+                    f'这句要 {slot["frames"]} 帧，所选 {len(sizes)} 镜共 {sum(sizes)} 帧'
+                )
+            spans = [0] * len(sizes)
+            for _ in range(slot['frames']):
+                available = (i for i, n in enumerate(spans) if n < sizes[i])
+                spans[min(available, key=spans.__getitem__)] += 1
+            output.append(
+                [
+                    {
+                        'shot': item['shot'],
+                        'focus': item['focus'],
+                        'frames': n,
+                        'offset': round((cap - n) * item['position'] / 100) / 30,
+                    }
+                    for item, cap, n in zip(cuts, sizes, spans)
+                ]
+            )
+        except (KeyError, ValueError, TypeError) as error:
+            errors.append(f'第 {slot["line"]} 句：{error}')
+    if errors:
+        raise ValueError('；'.join(errors))
+    return output
+
+
 def resolve_timeline(plan, clock, shots):
     cast = plan.get('cast')
     roles = {line['role'] for line in clock}

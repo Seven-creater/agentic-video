@@ -3,7 +3,7 @@ import unittest
 import wave
 from pathlib import Path
 
-from omni_story.agent.redub import bind_recording, resolve_timeline
+from omni_story.agent.redub import bind_recording, fit_to_recording, resolve_timeline
 from omni_story.agent.session import Session
 from omni_story.library.media import sha256_file
 
@@ -31,6 +31,21 @@ class FixedDubClockTests(unittest.TestCase):
         plan['lines'][1][0]['offset'] = 0.5
         with self.assertRaisesRegex(ValueError, '放不下'):
             resolve_timeline(plan, clock, shots)
+
+    def test_model_selects_shots_and_frame_allocator_obeys_source_capacity(self):
+        clock = [{'line': 1, 'role': '甲', 'frames': 39}]
+        sources = {'s': {'seconds': 0.3}, 't': {'seconds': 2.0}}
+        picks = [
+            [
+                {'shot': 's', 'focus': '甲', 'position': 0},
+                {'shot': 't', 'focus': '甲', 'position': 100},
+            ]
+        ]
+        line = fit_to_recording(picks, clock, sources)[0]
+        self.assertEqual([r['frames'] for r in line], [9, 30])
+        self.assertEqual(line[1]['offset'], 1.0)
+        with self.assertRaisesRegex(ValueError, '共 9 帧'):
+            fit_to_recording([[picks[0][0]]], clock, sources)
 
     def test_fixed_recording_is_pinned_on_resume(self):
         with tempfile.TemporaryDirectory() as directory:
