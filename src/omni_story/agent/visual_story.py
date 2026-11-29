@@ -335,6 +335,7 @@ def checked_board(v, evidence, sources, require_joint=True):
         if (
             c["kind"]
             not in ("relation", "speaker", "listener", "action", "reaction", "setting")
+            or type(c.get("once", False)) is not bool
             or not c.get("visible")
             or not c.get("purpose")
             or not isinstance(c["roles"], list)
@@ -342,7 +343,11 @@ def checked_board(v, evidence, sources, require_joint=True):
         ):
             raise ValueError(f"第{i + 1}刀缺少可见人物和画面用途")
         if c["kind"] == "relation":
-            if len(set(c["roles"])) < 2 or not c.get("shared"):
+            if (
+                len(set(c["roles"])) < 2
+                or not isinstance(c.get("shared"), str)
+                or not c["shared"].strip()
+            ):
                 raise ValueError("关系镜要说明同框双方与共同面向的物、任务或动作")
             joint.append(i)
         src = sources[k]
@@ -376,18 +381,102 @@ def checked_board(v, evidence, sources, require_joint=True):
     return v
 
 
+def fit_observed_cuts(cuts, evidence, sources):
+    """Intersect the proposed cuts with observed frames; never invent a replacement shot."""
+    kept = []
+    trims = []
+    played = []
+    for index, cut in enumerate(cuts, 1):
+        key = cut["shot"]
+        offset, length = cut["offset"], cut["frames"]
+        if type(offset) is not int or type(length) is not int or length < 1:
+            raise ValueError(f"第{index}刀入帧和帧数需要用整数")
+        source = sources[key]
+        origin = round(source["start"] * 30)
+        start = origin + max(offset, 0)
+        stop = origin + min(offset + length, evidence[key]["frames"])
+        # An adjacent repeat, or a replay of an already completed event, provides
+        # no new performance. Keep only the remaining continuous tail of the cut.
+        for j, (src, a, b, once) in enumerate(played):
+            if src == source["source_sha"] and start < b and a < stop:
+                if once or cut.get("once") or j == len(played) - 1:
+                    start = max(start, b)
+        if stop - start < 9:
+            trims.append(
+                {
+                    "proposed_cut": index,
+                    "shot": key,
+                    "result": "omitted",
+                    "reason": "已看范围内没有足够的新帧",
+                }
+            )
+            continue
+        if start - origin != offset or stop - start != length:
+            trims.append(
+                {
+                    "proposed_cut": index,
+                    "shot": key,
+                    "result": "trimmed",
+                    "requested": [offset, offset + length],
+                    "used": [start - origin, stop - origin],
+                }
+            )
+        kept.append({**cut, "offset": start - origin, "frames": stop - start})
+        played.append((source["source_sha"], start, stop, cut.get("once", False)))
+    return kept, trims
+
+
 def draft_board(model, brief, evidence, sources, notes):
+    # Keep the provider reply small. A row is expanded to named fields before time and
+    # identity checks, and expanded boards are used by every downstream consumer.
+    fields = (
+        "shot",
+        "offset",
+        "frames",
+        "kind",
+        "roles",
+        "shared",
+        "visible",
+        "purpose",
+        "once",
+    )
+
+    def validate(value):
+        rows = value["cuts"]
+        if not isinstance(rows, list):
+            raise ValueError("cuts应为行数组")
+        cuts = []
+        for i, raw in enumerate(rows, 1):
+            if not isinstance(raw, list):
+                raise ValueError("每刀按约定顺序填写九栏")
+            row = raw[1:] if len(raw) == len(fields) + 1 and raw[0] == i else raw[:]
+            if len(row) != len(fields):
+                raise ValueError("每刀九栏，首栏是素材库镜号")
+            if isinstance(row[0], str) and row[0].startswith(f"{i}/"):
+                row[0] = row[0][len(str(i)) + 1 :]
+            if not isinstance(row[0], str) or row[0] not in evidence:
+                raise ValueError(f"第{i}刀首栏须填clips里的真实镜号，收到 {row[0]!r}")
+            cuts.append(dict(zip(fields, row, strict=True)))
+        cuts, trims = fit_observed_cuts(cuts, evidence, sources)
+        board = {**value, "cuts": cuts, "source_adjustments": trims}
+        return checked_board(board, evidence, sources, brief["needs_joint"])
+
     return model.ask(
-        "picture-sequence",
-        "你是剪辑导演。先排一条完整静音戏，现在不要写台词。根据连续源画面的实际观看来定演员与适合留下的段落，目标是静音能看到关系如何从开头发展到变化。先建立环境、双方与共同焦点，再让具体行动引起对手反应，再找得到的转折或僵持收束；先后动作、眼神与物的关系比静态脸轮流出现重要。交易戏必须实际使用两名当事人与货品同框的好镜，并在情节需要时切回。共用近景可重复，状态变化动作只演一次。不要把陪同者当作当事人；允许同一组角色的相邻场，但需空间衔接可信。缺证据的次要场、后半段直接省，保留原参考的核心张力。只在可用素材的时间内编排，给以后短对白留下自然的说听节奏；每个拍子可以使用多刀，不追求行数或时长。"
-        ' 帧率30，offset从所选镜头原片开头起算，offset+frames不能超过clips首项给出的帧数。返回 {"cast":{"剧情角色":"本片固定可辨演员的外观"},"cuts":[{"shot":"真实编号","offset":0,"frames":30,"roles":["实际同框的剧情角色"],"kind":"relation/speaker/listener/action/reaction/setting选一","shared":"同框共同焦点或空串","visible":"实际画面中动作和站位","purpose":"这刀让观众明白什么","once":false}],"ending":"为何在此收住","omit":["省掉哪些无画面的原片内容及原因"]}。修订时根据盲看中具体的误读，使用补看的素材，必要时换整套场景，保持人物连续。',
+        "cut-from-evidence",
+        "用实看过的素材排一条连贯无声片，给随后配音留自然的说听节奏。先定演员，把同框双方及共同焦点交代清楚，交易戏要能看到双方与货品。"
+        "让下一刀的行动回应上一刀，引出怀疑或本片所需的关系变化，最后收在有表演的一拍。不要把陪同者算成当事人。"
+        "相邻场可用相同演员，注意空间。稳定的说话近景可复用，同一动作只完成一次。次要段落有缺口就舍去。修订时可用新素材换掉引起误读的镜头。"
+        "只写紧凑JSON，不写台词。cast为角色到固定外观的字典，ending一句，omit为省掉的内容列表，cuts为行数组。每行依序九栏："
+        "[镜号,段内入帧,帧数,类型,[同框的剧情角色],同框共同焦点,可见动作,剪辑用途,一次性动作布尔值]。"
+        "类型选relation/speaker/listener/action/reaction/setting，共同焦点可空，末三处文字各用短语。"
+        "每秒30帧，入帧+帧数不超过clips中给出的已核实帧数。避免把时间用在无变化的重复画面上。",
         {
             "brief": brief,
             "observed": evidence_packet(evidence),
             "previous_review": notes,
         },
-        lambda v: checked_board(v, evidence, sources, brief["needs_joint"]),
-        budget=8000,
+        validate,
+        budget=3400,
     )
 
 
@@ -421,9 +510,15 @@ def review_picture(s, tools, model, path, brief, expected_cast):
             raise ValueError("说明依据和缺口；全部清楚时缺口填无")
         return v
 
+    criteria = (
+        "你只按盲看记录核对。relationship表示观众描述的当事人身份关系与预期相符；interaction表示观众看到了双方围绕同一物件或任务的互动；turn表示实际看出了对应主要关系的变化或冲突，单独一次惊讶、地点转换或普通开心不算。"
+        if brief.get("needs_joint")
+        else "按盲看记录核对。relationship看主要人物和处境能否辨认，interaction看人物与空间、物件或任务间的实际行动，turn看委托需要的变化或收束。"
+    )
     assessed = model.ask(
         "compare-blind-account",
-        '你只按盲看记录核对。relationship表示观众描述的当事人身份关系与预期相符；interaction表示观众看到了双方围绕同一物件或任务的互动；turn表示实际看出了对应主要关系的变化或冲突，单独一次惊讶、地点转换或普通开心不算。不要因记录没提到逐字台词或确切物件而扣分。不能从盲看记录确认则填false。返回 {"relationship":true,"interaction":true,"turn":true,"evidence":"逐项指出盲看中的具体证据","missing":"需要补什么可见画面"}。',
+        criteria
+        + '不要因记录没提到逐字台词或确切物件而扣分。不能从盲看记录确认则填false。返回 {"relationship":true,"interaction":true,"turn":true,"evidence":"逐项指出盲看中的具体证据","missing":"需要补什么可见画面"}。',
         {
             "brief": brief,
             "fixed_actors": expected_cast,
@@ -596,7 +691,7 @@ def dub_picture(s, model, scout, selected, args):
     for _ in range(5):
         script = model.ask(
             "write-to-picture",
-            "现在才写剧本。依据已经剪好且已静音检验的画面，创作自然、口语化的中文对白。按当前能看见的货品和行动改写原片的问答节奏和辨识度，能用有来有回的短句演出试探、追问与顶撞即可；不声称画面刚发生未出现的动作。收在有表演的一拍。无须填满画面，不规定句数，允许停顿；同一句可以跨连续多刀。充分利用可用说话时间，别塞长句。按每秒约3.5至4个汉字预留表演时间，短镜优先合并；台词只写实际要读的话，不写角色名、括号及舞台指令。"
+            "现在才写剧本。依据已经剪好且已静音检验的画面，创作自然、口语化的中文对白。按当前能看见的人物、物件和行动改写原片的节奏，保留委托的主要变化；有问答时让双方的短句能接得住；不声称画面刚发生未出现的动作。收在有表演的一拍。无须填满画面，不规定句数，允许停顿；同一句可以跨连续多刀。充分利用可用说话时间，别塞长句。按每秒约3.5至4个汉字预留表演时间，短镜优先合并；台词只写实际要读的话，不写角色名、括号及舞台指令。"
             '如果提供实测超长反馈，只缩短超长句或并用空余画面，避免无关改写。返回 {"voices":{"角色":"Ethan/Moon/Kai/Cherry/Serena 中一个"},"cues":[{"first":1,"last":2,"role":"角色","text":"一句对白"}]}，刀号从1计。',
             {
                 "brief": scout["brief"],

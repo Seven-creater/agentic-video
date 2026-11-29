@@ -198,3 +198,21 @@ def test_two_catalog_ids_can_render_the_same_frames_then_dub_at_native_duration(
         < 1 / 48000
     )
     assert cue["speech_samples"] == 19200
+
+
+def test_unseen_and_completed_action_frames_are_omitted_with_an_audit_trail():
+    sources = {key: {"start": 10, "source_sha": "movie"} for key in ("a", "alias")}
+    evidence = {key: {"frames": 90} for key in sources}
+    cuts = [
+        clip("a", "relation", ["甲", "乙"], frames=40),
+        clip("a", "action", ["甲"], offset=40, frames=140, once=True),
+        clip("alias", "reaction", ["甲"], offset=60, frames=30),
+        clip("a", "action", ["乙"], offset=100, frames=60),
+    ]
+    used, changes = story.fit_observed_cuts(cuts, evidence, sources)
+    assert [(c["offset"], c["frames"]) for c in used] == [(0, 40), (40, 50)]
+    assert [(m["proposed_cut"], m["result"]) for m in changes] == [
+        (2, "trimmed"),
+        (3, "omitted"),
+        (4, "omitted"),
+    ]
