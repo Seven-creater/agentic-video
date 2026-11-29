@@ -205,6 +205,8 @@ def compile_patch(raw, state, limits, phase, cast):
             if (
                 merged
                 and merged[-1]["shot"] == r["shot"]
+                and merged[-1].get("framing", [0, 0, 100])
+                == r.get("framing", [0, 0, 100])
                 and merged[-1]["offset"] + merged[-1]["frames"] == r["offset"]
             ):
                 merged[-1]["frames"] += r["frames"]
@@ -488,7 +490,7 @@ def render(root, bank, server, state, patch, sources, voices):
 def changed_intervals(left, right):
     def positions(cuts):
         return [
-            (c["shot"], f)
+            (c["shot"], f, tuple(c.get("framing", [0, 0, 100])))
             for c in cuts
             for f in range(c["offset"], c["offset"] + c["frames"])
         ]
@@ -760,7 +762,23 @@ def main():
     p.add_argument("--run", required=True, type=Path)
     p.add_argument("--server", type=Path)
     p.add_argument("--rounds", type=int, default=2, choices=range(1, 5))
-    run(p.parse_args())
+    p.add_argument(
+        "--follow-reference",
+        action="store_true",
+        help="锁参考原句和角色，按实长重剪画面",
+    )
+    p.add_argument("--dialogue-sheet", type=Path, help="可选的已校对原句和配词表")
+    p.add_argument("--through", help="保留至哪句参考原话")
+    p.add_argument("--intent", help="要保住的段落和允许的轻微改动")
+    args = p.parse_args()
+    if args.follow_reference or args.dialogue_sheet or args.through:
+        from .reference_scene import run as run_passage
+
+        if not args.intent:
+            p.error("按参考剪辑须给出 --intent")
+        run_passage(args)
+    else:
+        run(args)
 
 
 if __name__ == "__main__":

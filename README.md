@@ -48,6 +48,14 @@ python -m omni_story.agent.edit_loop_export --result "$EDIT_RUN/result.json" --o
 
 `result.json` 保存原版、循环内选中的两版、每轮修改和用量。`audit/result.json` 和 `audit/per-round.json` 保存独立换序结果。双顺序不一致时保留分歧，由创作者看片。需要区分反馈与多次尝试的作用时，运行 `python -m omni_story.agent.edit_loop_controls --parent "$VISUAL_STORY_RUN" --run "$EDIT_RUN"`。这会另外计费，固定音轨组独立试剪相同次数，放开对白组只试一次。
 
+要保留参考剧本时，选择 `--follow-reference`。编辑先从父会话读取原参考和带时间的逐句转写，按原顺序保留连续段落，再按实际发声时长排画面。提供 `--dialogue-sheet` 时，文件须绑定参考 SHA-256，逐行列出原句编号、说者、核对后的原话和配词。两个音轨共用剪点，剪辑和复看都无权改动锁定文本。
+
+```bash
+python -m omni_story.agent.edit_loop --parent "$VISUAL_STORY_RUN" --run "$PASSAGE_RUN" \
+    --follow-reference --intent "$DIRECTOR_NOTE" --through "$LAST_ORIGINAL_LINE" \
+    --dialogue-sheet "$CHECKED_SCRIPT"
+```
+
 ## 安装
 
 服务器后台作业需要 Linux。建议 Python 3.13、Node.js 22、FFmpeg/FFprobe 和中文字体。模型连接使用 OpenCode 与官方 GLM 视觉 MCP；TTS 和实际声画审核使用配置的 Qwen 接口，视频处理可用 CPU。

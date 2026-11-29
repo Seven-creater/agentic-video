@@ -148,6 +148,8 @@ def source_rows(footage, sites):
 
 def filmstrip(root, cuts, sources):
     """Render only real source frames, keeping the exact same geometry for review and dubbing."""
+    from .redub import checked_framing
+
     parts = []
     for cut in cuts:
         src = sources[cut["shot"]]
@@ -156,7 +158,13 @@ def filmstrip(root, cuts, sources):
             src["seconds"] * 30 + 1e-6
         ):
             raise ValueError("选段越过实际源画面")
-        token = digest([src["source_sha"], src["start"], cut["offset"], n])
+        identity = [src["source_sha"], src["start"], cut["offset"], n]
+        crop = ""
+        if cut.get("framing"):
+            x, y, size = checked_framing(cut["framing"])
+            crop = f"crop=iw*{size}/100:ih*{size}/100:iw*{x}/100:ih*{y}/100,"
+            identity.append(cut["framing"])
+        token = digest(identity)
         folder = root / "picture-parts"
         folder.mkdir(parents=True, exist_ok=True)
         dest = folder / (token + ".mp4")
@@ -171,7 +179,8 @@ def filmstrip(root, cuts, sources):
                     src["source"],
                     "-an",
                     "-vf",
-                    "setpts=PTS-STARTPTS,fps=30,scale=960:540,setsar=1,format=yuv420p",
+                    crop
+                    + "setpts=PTS-STARTPTS,fps=30,scale=960:540,setsar=1,format=yuv420p",
                     "-frames:v",
                     n,
                     "-c:v",
