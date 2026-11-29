@@ -8,6 +8,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+CATALOG_TOOLS = ('search', 'scene')
+
 
 def encode(value):
     return json.dumps(
@@ -28,11 +30,17 @@ class Session:
         self.root = Path(directory).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(self.root / 'session.sqlite', timeout=30)
-        self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at REAL NOT NULL,
-                tool TEXT NOT NULL, args TEXT NOT NULL, status TEXT NOT NULL, result TEXT);
-        """)
+        with self.lock('schema'), self.db:
+            self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at REAL NOT NULL,
+                    tool TEXT NOT NULL, args TEXT NOT NULL, status TEXT NOT NULL, result TEXT,
+                    received_at REAL, finished_at REAL);
+            """)
+            columns = {row[1] for row in self.db.execute('PRAGMA table_info(events)')}
+            for field in ('received_at', 'finished_at'):
+                if field not in columns:
+                    self.db.execute(f'ALTER TABLE events ADD COLUMN {field} REAL')
 
     def __enter__(self):
         return self
@@ -55,29 +63,34 @@ class Session:
             'INSERT OR REPLACE INTO state VALUES (?,?)', (key, encode(value))
         )
 
-    def call(self, name, args, execute):
-        with self.lock():
+    def call(self, name, args, execute, received_at=None):
+        received_at = time.time() if received_at is None else received_at
+        catalog = name in CATALOG_TOOLS
+        with self.lock('catalog' if catalog else 'tool'):
+            # Only the previous owner of this lane can have abandoned these calls.
+            condition = 'IN' if catalog else 'NOT IN'
             with self.db:
                 self.db.execute(
-                    "UPDATE events SET status='interrupted' WHERE status='started'"
+                    f"UPDATE events SET status='interrupted' WHERE status='started' AND tool {condition} (?,?)",
+                    CATALOG_TOOLS,
                 )
                 row = self.db.execute(
-                    "INSERT INTO events(at,tool,args,status) VALUES (?,?,?,'started')",
-                    (time.time(), name, encode(args)),
+                    "INSERT INTO events(at,tool,args,status,received_at) VALUES (?,?,?,'started',?)",
+                    (time.time(), name, encode(args), received_at),
                 ).lastrowid
             try:
                 with self.db:
                     result = execute()
                     self.db.execute(
-                        "UPDATE events SET status='done',result=? WHERE id=?",
-                        (encode(result), row),
+                        "UPDATE events SET status='done',result=?,finished_at=? WHERE id=?",
+                        (encode(result), time.time(), row),
                     )
                 return result
             except Exception as error:
                 with self.db:
                     self.db.execute(
-                        "UPDATE events SET status='error',result=? WHERE id=?",
-                        (encode(str(error)[:1400]), row),
+                        "UPDATE events SET status='error',result=?,finished_at=? WHERE id=?",
+                        (encode(str(error)[:1400]), time.time(), row),
                     )
                 raise
 

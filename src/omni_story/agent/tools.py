@@ -1,4 +1,5 @@
 import json
+import math
 from functools import cached_property
 from pathlib import Path
 
@@ -27,7 +28,13 @@ LINES = {
     'type': 'array',
     'items': {
         'type': 'object',
-        'properties': {'role': STRING, 'text': STRING, 'shots': STRINGS},
+        'properties': {
+            'role': STRING,
+            'text': STRING,
+            'shots': STRINGS,
+            'offsets': {'type': 'array', 'items': NUMBER},
+            'focus': STRINGS,
+        },
         'required': ['role', 'text', 'shots'],
     },
 }
@@ -61,7 +68,7 @@ SPECS = {
         ['scene_id'],
     ),
     'edit': (
-        '保存或整体替换剪辑。cast 每个角色填 role、actor（场内人物编号或具体外观）、voice（Ethan/Moon/Kai/Cherry/Serena）。若找到3~8秒独立原声，sample 填其 shot 编号用于角色音色。lines 依次填 role、中文短台词、shots（一个或多个完整编号，可用听者反应）。每句按配音实际时长平分给所选镜头，短镜头尾帧延续。',
+        '保存或整体替换剪辑。cast 每个角色填 role、actor（场内人物编号或具体外观）、voice（Ethan/Moon/Kai/Cherry/Serena）。若找到3~8秒独立原声，sample 填其 shot 编号用于角色音色。lines 依次填 role、中文短台词、shots（一个或多个完整编号，可用听者反应）。每句按配音实际时长平分给所选镜头，短镜头尾帧延续。可用 offsets 为各镜头选段内入点秒数，默认零。可用 focus 逐镜注明预期画面主体，填已选角色名或 @action（物件、环境等动作）。',
         {'cast': CAST, 'lines': LINES},
         ['cast', 'lines'],
     ),
@@ -69,6 +76,26 @@ SPECS = {
         '分段保存台词和剪点。start 为一开始的行号，同一行号重放只覆盖对应行。已有 cast 可省略，首次可填 cast 和前几句。返回下一行号。',
         {'start': {'type': 'integer'}, 'cast': CAST, 'lines': LINES},
         ['start', 'lines'],
+    ),
+    'recut': (
+        '按句号只换画面，自动保留配音、对白和选角。一次可改不相邻的句子。offsets 和 focus 与 edit 相同。',
+        {
+            'changes': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'line': {'type': 'integer'},
+                        'shots': STRINGS,
+                        'offsets': {'type': 'array', 'items': NUMBER},
+                        'focus': STRINGS,
+                    },
+                    'required': ['line', 'shots'],
+                    'additionalProperties': False,
+                },
+            }
+        },
+        ['changes'],
     ),
     'recall': (
         '按 state 中的观察编号取回已有的完整看片意见。',
@@ -84,6 +111,16 @@ SPECS = {
         '用现有配音和镜头生成带字幕预览；用 look(target="preview") 观看。',
         {},
         [],
+    ),
+    'review_cast': (
+        '逐句看当前预览的人物和对手。起止句号都含，最多60秒。appearance_only 可先隐藏选角和台词提示，观察相邻画面的实际外观。',
+        {
+            'start_line': {'type': 'integer'},
+            'end_line': {'type': 'integer'},
+            'appearance_only': {'type': 'boolean'},
+            'include_focus': {'type': 'boolean'},
+        },
+        ['start_line', 'end_line'],
     ),
     'finish': ('导出当前已预览版本，记录选择理由。', {'reason': STRING}, ['reason']),
     'skill': (
@@ -129,21 +166,28 @@ class Tools:
             for k, (d, p, r) in SPECS.items()
         ]
 
-    def call(self, name, args):
-        if name not in SPECS or not isinstance(args, dict):
-            raise ValueError('未知工具或无效参数')
-        _, props, required = SPECS[name]
-        missing = [key for key in required if key not in args]
-        if missing:
-            raise ValueError('缺少 ' + ', '.join(missing))
-        args = {k: v for k, v in args.items() if k in props}
-
+    def call(self, name, args, received_at=None):
         def execute():
+            if (
+                not isinstance(name, str)
+                or name not in SPECS
+                or not isinstance(args, dict)
+            ):
+                raise ValueError('未知工具或无效参数')
+            _, properties, required = SPECS[name]
+            missing = [key for key in required if key not in args]
+            extra = [key for key in args if key not in properties]
+            if missing or extra:
+                raise ValueError(
+                    f'缺少字段 {missing}，未知字段 {extra}，可用字段 {list(properties)}'
+                )
             if self.s.get('final') and name not in ('state', 'finish', 'skill'):
                 raise ValueError('此片已导出；state 可查询交付回执')
             return getattr(self, 'do_' + name)(**args)
 
-        return self.s.call(name, args, execute)
+        return self.s.call(
+            name if isinstance(name, str) else '<invalid>', args, execute, received_at
+        )
 
     def do_state(self):
         keys = ['story', 'notes', 'edit', 'preview', 'final']
@@ -207,6 +251,8 @@ class Tools:
             if not saved:
                 raise ValueError('请先调用 preview')
             path = Path(saved['preview'])
+            if sha256_file(path) != saved['preview_sha256']:
+                raise ValueError('预览文件与渲染回执不符，请重新核对导出文件')
             offset = 0
             limit = saved['seconds']
             masks = []
@@ -240,6 +286,8 @@ class Tools:
         self.s.put(
             'viewed', ([x for x in views if x['id'] != item['id']] + [item])[-16:]
         )
+        if target == 'preview':
+            self.s.put('viewed_preview_sha256', saved['preview_sha256'])
         if target == 'reference':
             reference_views = self.s.get('reference_views', [])
             if item['id'] not in reference_views:
@@ -296,6 +344,44 @@ class Tools:
         )
         return dict(result, next_line=result['lines'] + 1)
 
+    def do_recut(self, changes):
+        previous = self.s.get('edit')
+        if not previous or not isinstance(changes, list) or not changes:
+            raise ValueError('请对已有剪辑提交至少一条换镜')
+        rows = list(previous['lines'])
+        changed = set()
+        for item in changes:
+            if not isinstance(item, dict) or set(item) - {
+                'line',
+                'shots',
+                'offsets',
+                'focus',
+            }:
+                raise ValueError('换镜只接受 line、shots、offsets、focus')
+            line = item.get('line')
+            if (
+                type(line) is not int
+                or not 1 <= line <= len(rows)
+                or line in changed
+                or not item.get('shots')
+            ):
+                raise ValueError('句号须有效、不重复，每句须有镜头')
+            row = rows[line - 1]
+            rows[line - 1] = {
+                'role': row['role'],
+                'text': row['text'],
+                **{k: v for k, v in item.items() if k != 'line'},
+            }
+            changed.add(line)
+        speech = self.s.get('speech')
+        cast = [
+            dict(role=role, **binding) for role, binding in previous['cast'].items()
+        ]
+        self.do_edit(cast, rows)
+        if speech:
+            self.s.put('speech', speech)
+        return {'saved_lines': sorted(changed), 'dubbed': bool(speech)}
+
     def do_edit(self, cast, lines):
         if not self.s.get('story_evidence'):
             raise ValueError(
@@ -342,6 +428,7 @@ class Tools:
                 binding['sample'] = b['sample']
             bindings[role] = binding
         normalized = []
+        picture_errors = []
         for i, row in enumerate(lines, 1):
             txt = row['text'].strip()
             keys = row['shots'] if isinstance(row['shots'], list) else [row['shots']]
@@ -351,7 +438,44 @@ class Tools:
                 raise ValueError(f'第{i}句字幕请使用单行纯文本')
             for k in keys:
                 select(k)
-            normalized.append({'text': txt, 'role': row['role'], 'shots': keys})
+            item = {'text': txt, 'role': row['role'], 'shots': keys}
+            if 'focus' in row:
+                focus = row['focus']
+                if (
+                    not isinstance(focus, list)
+                    or len(focus) != len(keys)
+                    or any(
+                        not isinstance(role, str)
+                        or (role != '@action' and role not in bindings)
+                        for role in focus
+                    )
+                ):
+                    picture_errors.append(
+                        f'第{i}句 focus 须有 {len(keys)} 项，填角色名 {list(bindings)} 或 @action'
+                    )
+                item['focus'] = focus
+            if 'offsets' in row:
+                offsets = row['offsets']
+                if not isinstance(offsets, list) or len(offsets) != len(keys):
+                    picture_errors.append(
+                        f'第{i}句 offsets 须有 {len(keys)} 个段内起点，只填起点秒数'
+                    )
+                    offsets = []
+                for key, offset in zip(keys, offsets):
+                    shot = selected[key]
+                    if (
+                        type(offset) not in (int, float)
+                        or not math.isfinite(offset)
+                        or not 0 <= offset <= shot['end'] - shot['start'] - 1 / 30
+                    ):
+                        picture_errors.append(
+                            f'第{i}句镜头 {key} 的入点须在素材范围内，并留下至少一帧'
+                        )
+                if any(offsets):
+                    item['offsets'] = offsets
+            normalized.append(item)
+        if picture_errors:
+            raise ValueError('；'.join(picture_errors))
         edit = {'cast': bindings, 'lines': normalized}
         if self.s.get('edit') != edit or self.s.get('selection') != selected:
             self.s.put('edit', edit)
@@ -384,9 +508,100 @@ class Tools:
     def do_preview(self):
         if not self.s.get('speech'):
             raise ValueError('先调用 dub，确认真实配音时长')
-        result = media.render(self.s.root, *self._inputs(), self.s.get('speech'))
+        edit, shots = self._inputs()
+        speech = self.s.get('speech')
+        result = dict(
+            media.render(self.s.root, edit, shots, speech),
+            adjacent_source_replays=media.adjacent_source_replays(edit, shots, speech),
+        )
         self.s.put('preview', result)
         return result
+
+    def do_review_cast(
+        self, start_line, end_line, appearance_only=False, include_focus=True
+    ):
+        preview = self.s.get('preview')
+        speech = self.s.get('speech')
+        if not preview or not speech:
+            raise ValueError('请先生成当前剪辑的预览')
+        edit = self.s.get('edit')
+        if not (
+            type(start_line) is int
+            and type(end_line) is int
+            and 1 <= start_line <= end_line <= len(speech)
+        ):
+            raise ValueError(f'请指定 1 到 {len(speech)} 之间的连续句号')
+        frames = media.line_frames(speech)
+        start = sum(frames[: start_line - 1])
+        length = sum(frames[start_line - 1 : end_line])
+        if length > 60 * 30:
+            raise ValueError('请缩小复查范围到60秒内')
+        cue = []
+        clock = 0
+        for i in range(start_line - 1, end_line):
+            row = edit['lines'][i]
+            cue.append(
+                [
+                    i + 1,
+                    round(clock / 30, 2),
+                    round((clock + frames[i]) / 30, 2),
+                    row['role'],
+                    row['text'],
+                ]
+            )
+            clock += frames[i]
+        if appearance_only:
+            question = (
+                '只观察外观，不按对白推断。按下列各时段分别描述画面左侧和右侧人物的颜色、耳形、'
+                '朝向与手上动作。部分身体在边缘也记录，看不清请说明。按时间指出两侧分别有无换人，'
+                '列出可见的变化依据。时段（编号、起止秒）：'
+                + json.dumps([row[:3] for row in cue])
+            )
+        else:
+            cast = {}
+            for role, binding in edit['cast'].items():
+                actor = binding['actor']
+                cast[role] = (
+                    self.footage.people.get(actor, {}).get('appearance') or actor
+                )
+            question = (
+                '逐句独立复核这段实际剪入的画面。先观察每句前景角色、对手外观、动作是否重播，'
+                '再对照配音角色。听者反应、同框、背影或画外音可以成立。'
+                '逐句写出实际可见外观和动作，再按相邻句报告观众会误认谁，指出句号与画面依据。'
+                '能分清的说清理由，看不清的记未判定。'
+                '选角外观：'
+                + json.dumps(cast, ensure_ascii=False)
+                + '。以下是句号、片段内起止秒、配音角色和字幕：'
+                + json.dumps(cue, ensure_ascii=False)
+            )
+            intentions = []
+            clock = 0
+            for i in range(start_line - 1, end_line):
+                row = edit['lines'][i]
+                for j, subject in enumerate(row.get('focus', [])):
+                    cut_start = clock + round(j * frames[i] / len(row['shots']))
+                    cut_end = clock + round((j + 1) * frames[i] / len(row['shots']))
+                    intentions.append(
+                        [
+                            i + 1,
+                            round(cut_start / 30, 2),
+                            round(cut_end / 30, 2),
+                            subject,
+                        ]
+                    )
+                clock += frames[i]
+            if intentions and include_focus:
+                question += (
+                    '。剪辑师已指定以下画面主体（句号、起止秒、角色，@action 表示动作或物件）。'
+                    '观察实际画面，逐项报告是否拍到指定主体；指定说话者的镜头要能辨认本人。'
+                    + json.dumps(intentions, ensure_ascii=False)
+                )
+        result = self.do_look('preview', question, start / 30, (start + length) / 30)
+        return dict(
+            result,
+            lines=[start_line, end_line],
+            preview_sha256=preview['preview_sha256'],
+        )
 
     def do_finish(self, reason):
         result = self.s.get('final') or self.s.get('preview')
@@ -397,6 +612,11 @@ class Tools:
         ):
             raise ValueError('需要当前剪辑已成功渲染的预览')
         if not self.s.get('final'):
+            if (
+                not result.get('preview_sha256')
+                or self.s.get('viewed_preview_sha256') != result['preview_sha256']
+            ):
+                raise ValueError('请用 look 或 review_cast 观看当前版本的预览再交付')
             result = dict(result, reason=reason)
             self.s.put('final', result)
         return result

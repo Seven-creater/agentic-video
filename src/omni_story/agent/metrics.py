@@ -62,6 +62,19 @@ def summarize(session):
         'tools': dict(tools),
         'agent_tokens': dict(tokens),
         'tool_spans': spans,
+        'tool_timings': [
+            {
+                'event_id': i,
+                'tool': tool,
+                'status': status,
+                'queue_ms': round((started - received) * 1000, 2),
+                'execution_ms': round((finished - started) * 1000, 2),
+            }
+            for i, tool, status, received, started, finished in session.db.execute(
+                'SELECT id,tool,status,received_at,at,finished_at FROM events '
+                'WHERE received_at IS NOT NULL AND finished_at IS NOT NULL ORDER BY id'
+            )
+        ],
         'elapsed_between_first_last_agent_event_s': round(
             (max(times) - min(times)) / 1000, 2
         )

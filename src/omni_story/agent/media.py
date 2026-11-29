@@ -244,6 +244,48 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     )
 
 
+def line_frames(speech):
+    return [
+        math.ceil((audio['seconds'] + (0.32 if i == len(speech) else 0.13)) * 30)
+        for i, audio in enumerate(speech, 1)
+    ]
+
+
+def shot_frames(frames, count, index):
+    return round((index + 1) * frames / count) - round(index * frames / count)
+
+
+def adjacent_source_replays(edit, shots, speech):
+    """Report source frames played in both adjacent cuts, including within a single line."""
+    previous = None
+    warnings = []
+    for number, (row, frames) in enumerate(zip(edit['lines'], line_frames(speech)), 1):
+        keys = row['shots']
+        for j, key in enumerate(keys):
+            shot = shots[key]
+            offset = row.get('offsets', [0] * len(keys))[j]
+            start = shot['start'] + offset
+            stop = min(shot['end'], start + shot_frames(frames, len(keys), j) / 30)
+            if previous and shot['source_sha'] == previous['source']:
+                overlap = min(stop, previous['stop']) - max(start, previous['start'])
+                if overlap >= 1 / 30 - 1e-7:
+                    warnings.append(
+                        {
+                            'lines': [previous['line'], number],
+                            'shots': [previous['key'], key],
+                            'shared_source_s': round(overlap, 3),
+                        }
+                    )
+            previous = {
+                'line': number,
+                'key': key,
+                'source': shot['source_sha'],
+                'start': start,
+                'stop': stop,
+            }
+    return warnings
+
+
 def render(root, edit, shots, speech):
     folder = root / 'renders' / digest([edit, shots, [s['sha256'] for s in speech], 2])
     folder.mkdir(parents=True, exist_ok=True)
@@ -258,26 +300,27 @@ def render(root, edit, shots, speech):
             raise RuntimeError('导出文件指纹与回执不符')
         return saved
     clock, captions, segments, audios = 0, [], [], []
-    for i, (line, audio) in enumerate(zip(edit['lines'], speech), 1):
+    for i, (line, audio, frames) in enumerate(
+        zip(edit['lines'], speech, line_frames(speech)), 1
+    ):
         if sha256_file(audio['path']) != audio['sha256']:
             raise RuntimeError('配音文件指纹与回执不符')
-        frames = math.ceil(
-            (audio['seconds'] + (0.32 if i == len(speech) else 0.13)) * 30
-        )
         keys = line['shots']
         if len(keys) > frames:
             raise ValueError('一句台词的镜头数超过画面帧数')
         for j, key in enumerate(keys):
             shot = shots[key]
-            n = round((j + 1) * frames / len(keys)) - round(j * frames / len(keys))
+            n = shot_frames(frames, len(keys), j)
             dest = folder / f'shot_{i}_{j}.mp4'
-            graph = masked_graph(1280, 720, shot['masks'], shot['seconds'])
+            offset = line['offsets'][j] if 'offsets' in line else 0
+            available = shot['end'] - shot['start'] - offset if offset else shot['seconds']
+            graph = masked_graph(1280, 720, shot['masks'], available)
             graph += f';[picture]fps=30,tpad=stop_mode=clone:stop_duration={n / 30 + 0.1:.4f},format=yuv420p[v]'
             ff(
                 '-ss',
-                shot['start'],
+                shot['start'] + offset,
                 '-t',
-                min(shot['seconds'], n / 30 + 0.06),
+                min(available, n / 30 + 0.06),
                 '-i',
                 shot['source'],
                 '-filter_complex',
