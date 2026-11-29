@@ -50,3 +50,4 @@
 | [INC-20261129-08](INC-20261129-08-review-format-errors-one-at-a-time.md) | 多场画面复核格式三次被拒：提示没说不能填 REF，报错一次只说一处 | A 线多场选片复核；致命停机 | 已部署（A 5f1888f3efdf），17 续跑后停在 INC-20261129-09 | 7df2730 |
 | [INC-20261129-09](INC-20261129-09-review-verdicts-drift-and-backup-blind-to-program-rejections.md) | 换备选后复核仍否决：一段主选、备选都缺画面，另几段两轮结论相反 | A 线多场选片复核；致命停机 | 部分修复（A 543fc1f9a916）；备选次数与复核判据待用户定，17 暂跳过 | eebf975 |
 | [INC-20261129-10](INC-20261129-10-creative-text-reply-cut.md) | 剧本剧情审核回复被服务商截断，创作链文本步骤没有退路，18 停下 | A 线创作链文本步骤；致命停机 | 已部署（A fa323ce9ede2），18 续跑中 | d6fa5b9 |
+| [INC-20261129-11](INC-20261129-11-short-utterance-clip-rejected.md) | 一个字的台词剪成 0.44 秒视频，被 GLM 看视频接口按格式错误（1210）拒收，21 停下 | A 线参考台词逐句认说话人；致命停机 | 已部署（A fc83fce0b2d5），21 续跑中 | d37595e |
