@@ -24,6 +24,18 @@ flowchart LR
     F --> O[最终字幕、实际声画审核与输出]
 ```
 
+## 先选画面，再写对白
+
+需要让素材决定对白和结尾时，可用以下入口。Agent 分页比较全库场景，实看入围镜头，然后剪一条无声片。静音复看发现人物关系、互动或转折不清楚时，会补看新的源镜头。配音只覆盖最后选用的剪点。连续三版仍有缺口时，记录会保留未通过项，供看片时核对。
+
+```bash
+python -m omni_story.agent.visual_story \
+  --reference "$REFERENCE" --library "$LIBRARY" --server "$SERVER_CONFIG" \
+  --run "$RUN_DIR" --intent "写下要保留的主要关系，以及哪些段落可以省"
+```
+
+同一委托、参考和素材库可用原命令续跑。运行目录的 `selected-picture.json` 保存每轮补选与盲看记录，`visual-story-result.json` 给出视频路径和逐句配音时间。
+
 ## 安装
 
 服务器后台作业需要 Linux。建议 Python 3.13、Node.js 22、FFmpeg/FFprobe 和中文字体。模型连接使用 OpenCode 与官方 GLM 视觉 MCP；TTS 和实际声画审核使用配置的 Qwen 接口，视频处理可用 CPU。

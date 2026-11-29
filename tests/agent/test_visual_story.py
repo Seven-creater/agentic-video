@@ -1,0 +1,200 @@
+from pathlib import Path
+
+import pytest
+
+from omni_story.agent import visual_story as story
+
+
+def clip(key, kind, roles, offset=0, frames=30, once=False):
+    return {
+        "shot": key,
+        "kind": kind,
+        "roles": roles,
+        "shared": "图纸",
+        "visible": "两位工匠围看桌上图纸",
+        "purpose": "指出画错的位置",
+        "offset": offset,
+        "frames": frames,
+        "once": once,
+    }
+
+
+def test_visible_relation_and_once_only_action_are_physical_source_constraints():
+    evidence = {s: {"frames": 90} for s in ("a", "b", "other-id")}
+    sources = {s: {"start": 8, "source_sha": "original-film"} for s in evidence}
+    board = {
+        "cast": {"师傅": "戴眼镜", "学徒": "紫衣"},
+        "cuts": [
+            clip("a", "relation", ["师傅", "学徒"]),
+            clip("b", "action", ["学徒"], offset=40, once=True),
+        ],
+        "ending": "停下手，交换目光",
+        "omit": ["新场地没有画面"],
+    }
+    assert story.checked_board(board, evidence, sources) == board
+    with pytest.raises(ValueError, match="一次性"):
+        story.checked_board(
+            {
+                **board,
+                "cuts": [
+                    *board["cuts"],
+                    clip("other-id", "reaction", ["学徒"], offset=40),
+                ],
+            },
+            evidence,
+            sources,
+        )
+    with pytest.raises(ValueError, match="同框"):
+        story.checked_board(
+            {**board, "cuts": [clip("a", "speaker", ["师傅"])]}, evidence, sources
+        )
+    with pytest.raises(ValueError, match="实际看过"):
+        story.checked_board(
+            {**board, "cuts": [clip("a", "relation", ["师傅", "学徒"], offset=80)]},
+            evidence,
+            sources,
+        )
+
+
+def test_script_may_omit_cuts_and_end_after_one_exchange():
+    board = {"cast": {"问": "甲", "答": "乙"}, "cuts": [{}] * 5}
+    v = {
+        "voices": {"问": "Kai", "答": "Moon"},
+        "cues": [
+            {"first": 2, "last": 3, "role": "问", "text": "谁画的？"},
+            {"first": 4, "last": 4, "role": "答", "text": "我。"},
+        ],
+    }
+    assert story.checked_script(v, board) == v
+    with pytest.raises(ValueError, match="重叠"):
+        story.checked_script(
+            {**v, "cues": [v["cues"][0], {**v["cues"][1], "first": 3}]}, board
+        )
+
+
+def test_failed_silent_review_reopens_unseen_sources_before_writing(
+    monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    footage = SimpleNamespace(
+        scenes={"a": {"record": "作坊"}, "b": {"record": "廊下"}},
+        neighbors=lambda _: [{"scene": "b"}],
+    )
+    t = SimpleNamespace(footage=footage)
+    scout = {
+        "shortlist": ["a"],
+        "nominees": [{"id": "a"}],
+        "brief": {"needs_joint": True},
+    }
+    src = {"a:1": {"action": "见面"}, "b:1": {"action": "对望"}}
+    monkeypatch.setattr(
+        story,
+        "source_rows",
+        lambda f, ids: {k: v for k, v in src.items() if k[0] in ids},
+    )
+    monkeypatch.setattr(story, "choose_ids", lambda *a: ["b"])
+
+    def inspect(s, tools, model, brief, sites, sources, seen, feedback):
+        if feedback:
+            assert feedback["missing"] == "看不到反应" and "a:1" in seen
+        return {sites[0] + ":1": {"observed": True}}
+
+    monkeypatch.setattr(story, "inspect_options", inspect)
+    monkeypatch.setattr(
+        story,
+        "draft_board",
+        lambda model, brief, ev, src, notes: {
+            "cast": {},
+            "cuts": [{"shot": k} for k in ev],
+        },
+    )
+    monkeypatch.setattr(
+        story, "filmstrip", lambda root, cuts, sources: Path(str(len(cuts)))
+    )
+    monkeypatch.setattr(
+        story,
+        "review_picture",
+        lambda s, t, m, path, brief, cast: {
+            "relationship": True,
+            "interaction": True,
+            "turn": str(path) == "2",
+            "evidence": "两方在场",
+            "missing": "看不到反应",
+        },
+    )
+    result = story.adapt_pictures(SimpleNamespace(root=tmp_path), t, None, scout)
+    assert result["selected"] == 2
+    assert result["trials"][1]["new_sources"] == ["b:1"]
+
+
+def test_two_catalog_ids_can_render_the_same_frames_then_dub_at_native_duration(
+    tmp_path, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    src_path = tmp_path / "source.mp4"
+    story.media.ff("-f", "lavfi", "-i", "color=s=96x54:r=30:d=1", src_path)
+    source = {
+        "source": src_path,
+        "source_sha": story.sha256_file(src_path),
+        "start": 0,
+        "seconds": 1,
+    }
+    sources = {"a": source, "alias": source}
+    cuts = [clip(k, "speaker", ["演员"]) for k in sources]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        paths = list(pool.map(lambda c: story.filmstrip(tmp_path, [c], sources), cuts))
+    assert paths[0] == paths[1]
+    picture = paths[0]
+    seconds = cuts[0]["frames"] / 30
+    wav = tmp_path / "speech.wav"
+    story.media.ff("-f", "lavfi", "-i", "sine=frequency=220:d=0.4", "-ar", 48000, wav)
+    cue = {"first": 1, "last": 1, "role": "演员", "text": "看这里"}
+    script = {"voices": {"演员": "Kai"}, "cues": [cue]}
+    fake = SimpleNamespace(ask=lambda *a: a[-1](script))
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test")
+    monkeypatch.setattr(
+        story.media,
+        "dub_lines",
+        lambda *a: [
+            {
+                "seconds": 0.4,
+                "path": str(wav),
+                "sha256": story.sha256_file(wav),
+            }
+        ],
+    )
+    selected = {
+        "board": {
+            "cast": {"演员": "蓝衣"},
+            "cuts": cuts[:1],
+            "ending": "回头",
+            "omit": [],
+        },
+        "review": {
+            "sha256": story.sha256_file(picture),
+            "relationship": True,
+            "interaction": True,
+            "turn": False,
+        },
+        "picture": picture,
+    }
+    result = story.dub_picture(
+        SimpleNamespace(root=tmp_path),
+        fake,
+        {"brief": {}},
+        selected,
+        None,
+    )
+    assert result["unresolved"] == ["turn"]
+    assert result["seconds"] == seconds
+    assert (
+        abs(
+            story.media.duration(Path(result["path"]).with_name("dialogue.wav"))
+            - seconds
+        )
+        < 1 / 48000
+    )
+    assert cue["speech_samples"] == 19200

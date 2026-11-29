@@ -1,0 +1,754 @@
+"""Adapt a reference to performances found in the whole library, before writing dialogue."""
+
+import argparse
+import json
+import math
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from omni_story.library.media import sha256_file
+from omni_story.library.state import write_json
+
+from . import media
+from .orchestrator import bind
+from .recorded_edit import Decisions, checked_ids, rank
+from .session import Session, digest
+from .tools import Tools
+
+
+def choose_ids(model, stage, task, payload, allowed, limit):
+    def check(value):
+        return checked_ids(value["ids"], allowed, 1, min(limit, len(allowed)))
+
+    return model.ask(stage, task + ' 返回 {"ids":["输入中的编号"]}。', payload, check)
+
+
+def scouting(s, tools, model):
+    path = Path(tools.manifest["reference"])
+    seconds = media.duration(path)
+    count = max(1, math.ceil(seconds / 40))
+    spans = [(i * seconds / count, (i + 1) * seconds / count) for i in range(count)]
+
+    def watch(span):
+        return media.view(
+            s.root,
+            tools.config,
+            path,
+            *span,
+            "描述人物、地点、双方在做什么，哪一步关系发生变化。请标出看得见的动作依据和只靠声音的信息。简短回答。",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        views = list(pool.map(watch, spans))
+    reference = tools.call("reference", {})
+
+    def check(value):
+        if (
+            not value.get("main")
+            or not value.get("roles")
+            or not isinstance(value.get("beats"), list)
+            or not value["beats"]
+        ):
+            raise ValueError("缺少主线、角色和各段观众要看懂的变化")
+        return value
+
+    brief = model.ask(
+        "visual-brief",
+        "把原片理解写成可替换道具的改编委托。main写核心关系，roles写主要人物的功能，beats按顺序写观众要看懂的变化，optional写可以省的支线与结尾。核心关系尽量压成少数可拍的阶段。返回含这些字段的JSON。",
+        {
+            "observations": [v["observation"] for v in views],
+            "transcript": reference["transcript"],
+        },
+        check,
+    )
+
+    def adaptation(v):
+        if (
+            type(v.get("needs_joint")) is not bool
+            or not v.get("main")
+            or not isinstance(v.get("roles"), list)
+            or not v["roles"]
+            or not isinstance(v.get("beats"), list)
+            or not v["beats"]
+            or not isinstance(v.get("optional"), list)
+        ):
+            raise ValueError("需要main、roles、beats、optional及布尔值needs_joint")
+        return v
+
+    brief = model.ask(
+        "adaptation-intent",
+        '根据原片观察和创作者要求明确这一版优先级。只留下能独立成戏的主要关系、变化和必要角色；有可替代表演就不要求原事件复现，后面的支线按需舍弃。needs_joint表示核心互动需要当事双方和共同焦点在一镜内可见（与只有独白的片子有区别）。返回 {"main":"一句主线","roles":["必要角色"],"beats":["一段观众要懂的变化"],"optional":["可以省"],"needs_joint":true}。',
+        {"original": brief, "request": s.get("creative_intent")},
+        adaptation,
+    )
+    nominees = rank(model, tools.footage, brief)
+    summaries = {
+        row["id"]: tools.footage.scenes[row["id"]]["record"][:520] for row in nominees
+    }
+    shortlist = choose_ids(
+        model,
+        "compare-sites",
+        "从全库各页提名里，挑三处最值得比较原画的地点。优先原片主要人物与相关物件能在同一镜头建立明确的空间关系、中后段有动作反馈可改变观众理解。文字有歧义也可送实看。",
+        {"brief": brief, "nominees": nominees, "scenes": summaries},
+        summaries,
+        3,
+    )
+    out = {
+        "brief": brief,
+        "reference_views": [v["observation_id"] for v in views],
+        "reference_sha256": tools.manifest["reference_sha256"],
+        "library_size": len(tools.footage.scenes),
+        "nominees": nominees,
+        "shortlist": shortlist,
+    }
+    write_json(s.root / "scout.json", out)
+    return out
+
+
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ("reference", "library", "server", "run"):
+        p.add_argument("--" + name, type=Path, required=True)
+    p.add_argument(
+        "--intent", default="保住主要内容和观众能看懂的关系变化。次要段落按素材取舍。"
+    )
+    return p.parse_args()
+
+
+def context(s, args):
+    bind(s, args.reference, args.library, args.server, memory=False)
+    if s.get("creative_intent") not in (None, args.intent):
+        raise ValueError("续跑须保持同一创作委托")
+    with s.db:
+        s.put("creative_intent", args.intent)
+    model = Decisions(s.root, args.server)
+    os.environ["Z_AI_API_KEY"] = model.key
+    return Tools(s), model
+
+
+def source_rows(footage, sites):
+    rows = {}
+    for sid in sites:
+        for i, src in enumerate(footage.parts(sid).values(), 1):
+            rows[f"{sid}:{i}"] = src
+    return rows
+
+
+def filmstrip(root, cuts, sources):
+    """Render only real source frames, keeping the exact same geometry for review and dubbing."""
+    parts = []
+    for cut in cuts:
+        src = sources[cut["shot"]]
+        n = cut["frames"]
+        if cut["offset"] < 0 or cut["offset"] + n > math.floor(
+            src["seconds"] * 30 + 1e-6
+        ):
+            raise ValueError("选段越过实际源画面")
+        token = digest([src["source_sha"], src["start"], cut["offset"], n])
+        folder = root / "picture-parts"
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / (token + ".mp4")
+        if not dest.is_file():
+            # Different catalog shots can refer to the same physical source frames.
+            with TemporaryDirectory(dir=folder) as work:
+                tmp = Path(work) / "part.mp4"
+                media.ff(
+                    "-ss",
+                    src["start"] + cut["offset"] / 30,
+                    "-i",
+                    src["source"],
+                    "-an",
+                    "-vf",
+                    "setpts=PTS-STARTPTS,fps=30,scale=960:540,setsar=1,format=yuv420p",
+                    "-frames:v",
+                    n,
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    2,
+                    "-crf",
+                    17,
+                    "-preset",
+                    "veryfast",
+                    tmp,
+                )
+                count = int(
+                    media.run(
+                        [
+                            "ffprobe",
+                            "-v",
+                            "error",
+                            "-select_streams",
+                            "v",
+                            "-show_entries",
+                            "stream=nb_frames",
+                            "-of",
+                            "csv=p=0",
+                            tmp,
+                        ]
+                    )
+                )
+                if count != n:
+                    raise ValueError(f"{cut['shot']} 源段不足 {n} 帧")
+                tmp.replace(dest)
+        parts.append(dest)
+    folder = root / "pictures" / digest([p.name for p in parts])
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "silent.mp4"
+    if not path.is_file():
+        with TemporaryDirectory(dir=folder) as work:
+            temp = Path(work)
+            # Source names are SHA-256 digests generated here, relative to the list.
+            (temp / "parts.txt").write_text(
+                "".join(f"file '../../../picture-parts/{p.name}'\n" for p in parts)
+            )
+            media.ff(
+                "-f",
+                "concat",
+                "-safe",
+                0,
+                "-i",
+                "parts.txt",
+                "-an",
+                "-c:v",
+                "copy",
+                "silent.mp4",
+                cwd=temp,
+            )
+            (temp / "silent.mp4").replace(path)
+    return path
+
+
+def inspect_options(s, tools, model, scout, sites, sources, seen, feedback=None):
+    fresh = {
+        k: v for k, v in sources.items() if k.split(":")[0] in sites and k not in seen
+    }
+    if not fresh:
+        return {}
+    indices = {
+        k: [v["seconds"], v["people"], v["action"], v["speech"]]
+        for k, v in fresh.items()
+    }
+
+    def select(v):
+        ids = checked_ids(v["ids"], fresh, 1, min(20, len(fresh)))
+        if set(sites) & {k.split(":")[0] for k in fresh} != {
+            k.split(":")[0] for k in ids
+        }:
+            raise ValueError("每个待核对场至少选一镜实看")
+        return ids
+
+    selected = model.ask(
+        "look-for-performances",
+        '决定实看片单。每处挑能比较场所、同框双方与核心物件、说者听者反应、互动能否发生变化的镜头。保留不够近但能解释关系的镜头。需要补选时优先未看过的关系镜、动作转折和收束。每处约4至6镜，最多20镜，返回 {"ids":["镜号"]}。',
+        {
+            "story": scout["brief"],
+            "sites": sites,
+            "inventory": indices,
+            "review": feedback,
+        },
+        select,
+    )
+    # Neighbouring clips are grouped for viewing; shot/time boundaries travel with the pixels.
+    groups = []
+    for sid in sites:
+        pool = [k for k in selected if k.split(":")[0] == sid]
+        pool.sort(key=lambda k: fresh[k]["start"])
+        groups.extend(pool[i : i + 4] for i in range(0, len(pool), 4))
+
+    def watch(keys):
+        cuts = []
+        spans = []
+        cursor = 0
+        for k in keys:
+            n = min(180, math.floor(fresh[k]["seconds"] * 30 + 1e-6))
+            cuts.append({"shot": k, "offset": 0, "frames": n})
+            spans.append([k, round(cursor / 30, 2), round((cursor + n) / 30, 2)])
+            cursor += n
+        path = filmstrip(s.root, cuts, fresh)
+        question = (
+            "观察这组没有声音的源画面。按给定时间表逐镜写看得见的参与者外观、谁在什么位置、谁看谁、两者与物件是否同时可见、谁的口部确实活动、有什么动作或态度变化。区分群像和有对向互动的同框镜；不确定写不明。不要根据文字推演。每镜简短，写明哪个段内秒数最清楚。时间表"
+            + json.dumps(spans, ensure_ascii=False)
+        )
+        ob = media.view(
+            s.root, tools.config, path, 0, cursor / 30, question, silent=True
+        )
+        return keys, ob, cuts
+
+    evidence = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for keys, ob, cuts in pool.map(watch, groups):
+            for key, cut in zip(keys, cuts):
+                evidence[key] = {
+                    "receipt": ob["observation_id"],
+                    "group": keys,
+                    "observation": ob["observation"],
+                    "frames": cut["frames"],
+                    "action": fresh[key]["action"],
+                }
+    return evidence
+
+
+def evidence_packet(evidence):
+    return {
+        "clips": {
+            k: [v["frames"], v["receipt"][:12], v["action"]]
+            for k, v in evidence.items()
+        },
+        "views": {v["receipt"][:12]: v["observation"] for v in evidence.values()},
+    }
+
+
+def checked_board(v, evidence, sources, require_joint=True):
+    cast = v["cast"]
+    cuts = v["cuts"]
+    if (
+        not isinstance(cast, dict)
+        or not cast
+        or any(not isinstance(a, str) or not a.strip() for a in cast.values())
+    ):
+        raise ValueError("cast 应给出角色及确定的外观")
+    if (
+        not isinstance(cuts, list)
+        or not 1 <= len(cuts) <= 32
+        or not v.get("ending")
+        or not isinstance(v.get("omit"), list)
+    ):
+        raise ValueError("需要有序剪点、收尾依据和省去的内容")
+    used_events = []
+    joint = []
+    for i, c in enumerate(cuts):
+        k = c["shot"]
+        if (
+            k not in evidence
+            or type(c["offset"]) is not int
+            or type(c["frames"]) is not int
+            or c["offset"] < 0
+            or c["frames"] < 9
+            or c["offset"] + c["frames"] > evidence[k]["frames"]
+        ):
+            raise ValueError(
+                f"第{i + 1}刀需要使用实际看过的源区间，offset、frames均为30fps段内整数"
+            )
+        if (
+            c["kind"]
+            not in ("relation", "speaker", "listener", "action", "reaction", "setting")
+            or not c.get("visible")
+            or not c.get("purpose")
+            or not isinstance(c["roles"], list)
+            or any(r not in cast for r in c["roles"])
+        ):
+            raise ValueError(f"第{i + 1}刀缺少可见人物和画面用途")
+        if c["kind"] == "relation":
+            if len(set(c["roles"])) < 2 or not c.get("shared"):
+                raise ValueError("关系镜要说明同框双方与共同面向的物、任务或动作")
+            joint.append(i)
+        src = sources[k]
+        a = round(src["start"] * 30) + c["offset"]
+        b = a + c["frames"]
+        if c.get("once"):
+            used_events.append((i, src["source_sha"], a, b))
+        if (
+            i
+            and cuts[i - 1]["shot"] == k
+            and c["offset"] < cuts[i - 1]["offset"] + cuts[i - 1]["frames"]
+        ):
+            raise ValueError("相邻两刀倒放了刚演过的源帧")
+    if require_joint and not joint:
+        raise ValueError(
+            "此关系戏至少要有一次经过实看的双方及共同焦点同框；缺素材应补选"
+        )
+    for index, source, start, end in used_events:
+        for j, c in enumerate(cuts):
+            raw = sources[c["shot"]]
+            a = round(raw["start"] * 30) + c["offset"]
+            if (
+                j != index
+                and raw["source_sha"] == source
+                and a < end
+                and start < a + c["frames"]
+            ):
+                raise ValueError(
+                    "已完成的一次性动作不能重复播放；请选稳定回应或其他机位"
+                )
+    return v
+
+
+def draft_board(model, brief, evidence, sources, notes):
+    return model.ask(
+        "picture-sequence",
+        "你是剪辑导演。先排一条完整静音戏，现在不要写台词。根据连续源画面的实际观看来定演员与适合留下的段落，目标是静音能看到关系如何从开头发展到变化。先建立环境、双方与共同焦点，再让具体行动引起对手反应，再找得到的转折或僵持收束；先后动作、眼神与物的关系比静态脸轮流出现重要。交易戏必须实际使用两名当事人与货品同框的好镜，并在情节需要时切回。共用近景可重复，状态变化动作只演一次。不要把陪同者当作当事人；允许同一组角色的相邻场，但需空间衔接可信。缺证据的次要场、后半段直接省，保留原参考的核心张力。只在可用素材的时间内编排，给以后短对白留下自然的说听节奏；每个拍子可以使用多刀，不追求行数或时长。"
+        ' 帧率30，offset从所选镜头原片开头起算，offset+frames不能超过clips首项给出的帧数。返回 {"cast":{"剧情角色":"本片固定可辨演员的外观"},"cuts":[{"shot":"真实编号","offset":0,"frames":30,"roles":["实际同框的剧情角色"],"kind":"relation/speaker/listener/action/reaction/setting选一","shared":"同框共同焦点或空串","visible":"实际画面中动作和站位","purpose":"这刀让观众明白什么","once":false}],"ending":"为何在此收住","omit":["省掉哪些无画面的原片内容及原因"]}。修订时根据盲看中具体的误读，使用补看的素材，必要时换整套场景，保持人物连续。',
+        {
+            "brief": brief,
+            "observed": evidence_packet(evidence),
+            "previous_review": notes,
+        },
+        lambda v: checked_board(v, evidence, sources, brief["needs_joint"]),
+        budget=8000,
+    )
+
+
+def review_picture(s, tools, model, path, brief, expected_cast):
+    question = (
+        "你是第一次看片的观众，只看匿名无声画面。按开头、中段、结尾，谁跟谁围绕什么在做什么？"
+        "哪些可见行动或反应让关系发生了变化？请写时间和画面证据。对角色身份、情绪、是否出现意见分歧没把握就直说，不要读字或补写剧情。"
+    )
+    sections = max(1, math.ceil(media.duration(path) / 35))
+    span = media.duration(path) / sections
+    obs = [
+        media.view(
+            s.root,
+            tools.config,
+            path,
+            i * span,
+            (i + 1) * span,
+            question,
+            silent=True,
+            masks=[{"x": 0.12, "y": 0.81, "w": 0.76, "h": 0.175}],
+        )
+        for i in range(sections)
+    ]
+
+    def check(v):
+        if any(
+            type(v.get(k)) is not bool for k in ("relationship", "interaction", "turn")
+        ):
+            raise ValueError("三项均返回JSON布尔值")
+        if not v.get("evidence") or not v.get("missing"):
+            raise ValueError("说明依据和缺口；全部清楚时缺口填无")
+        return v
+
+    assessed = model.ask(
+        "compare-blind-account",
+        '你只按盲看记录核对。relationship表示观众描述的当事人身份关系与预期相符；interaction表示观众看到了双方围绕同一物件或任务的互动；turn表示实际看出了对应主要关系的变化或冲突，单独一次惊讶、地点转换或普通开心不算。不要因记录没提到逐字台词或确切物件而扣分。不能从盲看记录确认则填false。返回 {"relationship":true,"interaction":true,"turn":true,"evidence":"逐项指出盲看中的具体证据","missing":"需要补什么可见画面"}。',
+        {
+            "brief": brief,
+            "fixed_actors": expected_cast,
+            "blind_accounts": [o["observation"] for o in obs],
+        },
+        check,
+    )
+    return {**assessed, "blind": obs, "sha256": sha256_file(path)}
+
+
+def adapt_pictures(s, tools, model, scout):
+    sources = source_rows(tools.footage, scout["shortlist"])
+    evidence = {}
+    trials = []
+    feedback = None
+    sites = scout["shortlist"]
+    for turn in range(3):
+        if trials:
+            # Re-open physical source options (same scene, neighbours and other full-library nominees).
+            previous_sites = {
+                c["shot"].split(":")[0] for c in trials[-1]["board"]["cuts"]
+            }
+            scope = list(
+                dict.fromkeys(
+                    sorted(previous_sites)
+                    + [
+                        n["scene"]
+                        for sid in sorted(previous_sites)
+                        for n in tools.footage.neighbors(sid)
+                    ]
+                    + [r["id"] for r in scout["nominees"]]
+                )
+            )
+            sources.update(source_rows(tools.footage, scope))
+            available = {
+                sid: {
+                    "summary": tools.footage.scenes[sid]["record"][:320],
+                    "unseen": [
+                        [k, v["action"][:85]]
+                        for k, v in sources.items()
+                        if k.split(":")[0] == sid and k not in evidence
+                    ][:18],
+                }
+                for sid in scope
+            }
+            available = {k: v for k, v in available.items() if v["unseen"]}
+            if not available:
+                break
+            sites = choose_ids(
+                model,
+                "reopen-search",
+                "盲看没看懂，需要重新查原素材。选1至2处实际有未看镜头的地点去补证据。优先同组演员的互动、听者和清楚的转折；必要时选另一个全库入围地点。",
+                {"need": feedback, "available": available},
+                available,
+                2,
+            )
+        extra = inspect_options(
+            s, tools, model, scout, sites, sources, evidence, feedback
+        )
+        evidence.update(extra)
+        write_json(s.root / "observed-sources.json", evidence)
+        board = draft_board(model, scout["brief"], evidence, sources, feedback)
+        path = filmstrip(s.root, board["cuts"], sources)
+        verdict = review_picture(s, tools, model, path, scout["brief"], board["cast"])
+        trial = {
+            "board": board,
+            "picture": str(path),
+            "review": verdict,
+            "new_sources": list(extra),
+            "search_sites": sites,
+        }
+        trials.append(trial)
+        write_json(s.root / f"picture-pass-{turn + 1}.json", trial)
+        if all(verdict[k] for k in ("relationship", "interaction", "turn")):
+            break
+        feedback = {
+            "missing": verdict["missing"],
+            "blind": verdict["evidence"],
+            "actual_storyboard": board,
+        }
+
+    def score(t):
+        v = t["review"]
+        return (
+            sum(v[k] for k in ("relationship", "interaction", "turn")),
+            v["relationship"],
+            v["turn"],
+        )
+
+    best = max(trials, key=score)
+    selection = {
+        "selected": trials.index(best) + 1,
+        "unresolved": [
+            k for k in ("relationship", "interaction", "turn") if not best["review"][k]
+        ],
+        "trials": [
+            {
+                "search_sites": t["search_sites"],
+                "new_sources": t["new_sources"],
+                "review": t["review"],
+            }
+            for t in trials
+        ],
+        **best,
+    }
+    write_json(s.root / "selected-picture.json", selection)
+    return selection
+
+
+def run_picture(s, tools, model):
+    scout = scouting(s, tools, model)
+    return adapt_pictures(s, tools, model, scout)
+
+
+def checked_script(value, board):
+    cast = board["cast"]
+    voices = value["voices"]
+    cues = value["cues"]
+    cuts = board["cuts"]
+    if set(voices) != set(cast) or any(
+        v not in {"Kai", "Moon", "Serena", "Cherry", "Ethan"} for v in voices.values()
+    ):
+        raise ValueError("为每位角色从给定预设选音色")
+    if len(cast) <= 5 and len(set(voices.values())) != len(cast):
+        raise ValueError("不同角色应可从声音区分")
+    if not isinstance(cues, list) or not cues:
+        raise ValueError("需要可说出口的台词")
+    prev = 0
+    for cue in cues:
+        a, b = cue["first"], cue["last"]
+        if type(a) is not int or type(b) is not int or not prev < a <= b <= len(cuts):
+            raise ValueError("first、last为连续画面刀号，按时间排列，不得重叠")
+        if (
+            cue["role"] not in cast
+            or not isinstance(cue["text"], str)
+            or not cue["text"].strip()
+        ):
+            raise ValueError("台词须绑定已选演员")
+        prev = b
+    return value
+
+
+def dub_picture(s, model, scout, selected, args):
+
+    import numpy as np
+
+    from omni_story.library.audio_render import SAMPLE_RATE, _wav
+
+    board = selected["board"]
+    cuts = board["cuts"]
+    starts = [0]
+    for c in cuts:
+        starts.append(starts[-1] + c["frames"])
+    rows = [
+        {
+            "cut": i,
+            "visible": c["visible"],
+            "purpose": c["purpose"],
+            "roles": c["roles"],
+            "kind": c["kind"],
+            "seconds": round(c["frames"] / 30, 2),
+        }
+        for i, c in enumerate(cuts, 1)
+    ]
+    if not os.environ.get("DASHSCOPE_API_KEY"):
+        os.environ["DASHSCOPE_API_KEY"] = json.loads(
+            args.server.with_name("credentials.json").read_text()
+        )["DASHSCOPE_API_KEY"]
+    retry = None
+    for _ in range(5):
+        script = model.ask(
+            "write-to-picture",
+            "现在才写剧本。依据已经剪好且已静音检验的画面，创作自然、口语化的中文对白。按当前能看见的货品和行动改写原片的问答节奏和辨识度，能用有来有回的短句演出试探、追问与顶撞即可；不声称画面刚发生未出现的动作。收在有表演的一拍。无须填满画面，不规定句数，允许停顿；同一句可以跨连续多刀。充分利用可用说话时间，别塞长句。按每秒约3.5至4个汉字预留表演时间，短镜优先合并；台词只写实际要读的话，不写角色名、括号及舞台指令。"
+            '如果提供实测超长反馈，只缩短超长句或并用空余画面，避免无关改写。返回 {"voices":{"角色":"Ethan/Moon/Kai/Cherry/Serena 中一个"},"cues":[{"first":1,"last":2,"role":"角色","text":"一句对白"}]}，刀号从1计。',
+            {
+                "brief": scout["brief"],
+                "actors": board["cast"],
+                "locked_picture": rows,
+                "ending": board["ending"],
+                "omissions": board["omit"],
+                "length_feedback": retry,
+            },
+            lambda v: checked_script(v, board),
+        )
+        edit = {
+            "cast": {r: {"voice": v} for r, v in script["voices"].items()},
+            "lines": script["cues"],
+        }
+        speech = media.dub_lines(s.root, edit, {})
+        over = []
+        for i, (cue, voice) in enumerate(zip(script["cues"], speech)):
+            span = (starts[cue["last"]] - starts[cue["first"] - 1]) / 30
+            if voice["seconds"] > span * 1.12:
+                over.append(
+                    [i + 1, cue["text"], round(voice["seconds"], 2), round(span, 2)]
+                )
+        if not over:
+            break
+        retry = {
+            "previous": script,
+            "overlong_measured_seconds_and_allowed_seconds": over,
+        }
+    else:
+        raise ValueError("实测配音仍放不下已选画面；未截断台词")
+    folder = (
+        s.root
+        / "dub"
+        / digest([script, selected["review"]["sha256"], [v["sha256"] for v in speech]])
+    )
+    folder.mkdir(parents=True, exist_ok=True)
+    mix = np.zeros(starts[-1] * (SAMPLE_RATE // 30), np.float32)
+    captions = []
+    for i, (cue, line) in enumerate(zip(script["cues"], speech)):
+        a = starts[cue["first"] - 1]
+        b = starts[cue["last"]]
+        n = (b - a) * (SAMPLE_RATE // 30)
+        tempo = max(1, line["seconds"] / (n / SAMPLE_RATE))
+        pcm = media.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                line["path"],
+                "-af",
+                f"atempo={tempo:.8f}" if tempo > 1 else "anull",
+                "-f",
+                "f32le",
+                "-ar",
+                SAMPLE_RATE,
+                "-ac",
+                1,
+                "-",
+            ]
+        )
+        audio = np.frombuffer(pcm, dtype="<f4")
+        if len(audio) > n:
+            # atempo uses overlapping windows. Keep the actual full utterance within its cue.
+            audio = np.interp(
+                np.linspace(0, len(audio) - 1, n), np.arange(len(audio)), audio
+            ).astype(np.float32)
+        start = a * (SAMPLE_RATE // 30) + min(
+            int(0.09 * SAMPLE_RATE), (n - len(audio)) // 2
+        )
+        mix[start : start + len(audio)] = audio
+        captions.append(
+            (
+                start // (SAMPLE_RATE // 30),
+                math.ceil((start + len(audio)) / (SAMPLE_RATE // 30)),
+                cue["text"],
+            )
+        )
+        cue.update(
+            start_frame=a,
+            end_frame=b,
+            speech_start_sample=start,
+            speech_samples=len(audio),
+            tempo=round(tempo, 4),
+        )
+    wav = folder / "dialogue.wav"
+    _wav(wav, np.repeat(mix[:, None], 2, axis=1))
+    if abs(media.duration(wav) - starts[-1] / 30) > 1 / SAMPLE_RATE:
+        raise ValueError("新配音样本数与锁定画面不一致")
+    (folder / "captions.ass").write_text(media.ass_text(captions))
+    film = folder / "film.mp4"
+    media.ff(
+        "-i",
+        selected["picture"],
+        "-i",
+        wav,
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+        "-movflags",
+        "+faststart",
+        folder / "film.part.mp4",
+    )
+    (folder / "film.part.mp4").replace(film)
+    media.ff("-xerror", "-i", film, "-f", "null", "-")
+    result = {
+        "path": str(film),
+        "sha256": sha256_file(film),
+        "frames": starts[-1],
+        "seconds": starts[-1] / 30,
+        "script": script,
+        "captions": str(folder / "captions.ass"),
+        "picture_sha256": selected["review"]["sha256"],
+        "unresolved": [
+            k
+            for k in ("relationship", "interaction", "turn")
+            if not selected["review"][k]
+        ],
+        "speech": speech,
+    }
+    write_json(s.root / "visual-story-result.json", result)
+    return result
+
+
+def main():
+    args = arguments()
+    with Session(args.run) as s, s.lock("visual-story"):
+        tools, model = context(s, args)
+        result_path = s.root / "visual-story-result.json"
+        if result_path.exists():
+            result = json.loads(result_path.read_text())
+            if sha256_file(result["path"]) != result["sha256"]:
+                raise ValueError("交付文件与回执指纹不同")
+            return result
+        selected_path = s.root / "selected-picture.json"
+        if selected_path.exists():
+            selected = json.loads(selected_path.read_text())
+            if sha256_file(selected["picture"]) != selected["review"]["sha256"]:
+                raise ValueError("本次配音须绑定静音复看过的画面")
+        else:
+            selected = run_picture(s, tools, model)
+        scout = json.loads((s.root / "scout.json").read_text())
+        return dub_picture(s, model, scout, selected, args)
+
+
+if __name__ == "__main__":
+    main()
