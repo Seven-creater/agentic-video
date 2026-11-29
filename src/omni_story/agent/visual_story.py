@@ -466,6 +466,12 @@ def draft_board(model, brief, evidence, sources, notes):
             if not isinstance(raw, list):
                 raise TypeError("每刀按约定顺序填写九栏")
             row = raw[1:] if len(raw) == len(fields) + 1 and raw[0] == i else raw[:]
+            if (
+                row
+                and isinstance(row[-1], str)
+                and row[-1].lower() in ("true", "false")
+            ):
+                row[-1] = row[-1].lower() == "true"
             # Models sometimes combine the last two descriptions. Preserve their
             # exact words for both fields; the silent viewer still checks the claim.
             if (
