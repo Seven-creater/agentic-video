@@ -152,7 +152,10 @@ def test_two_catalog_ids_can_render_the_same_frames_then_dub_at_native_duration(
     wav = tmp_path / "speech.wav"
     story.media.ff("-f", "lavfi", "-i", "sine=frequency=220:d=0.4", "-ar", 48000, wav)
     cue = {"first": 1, "last": 1, "role": "演员", "text": "看这里"}
-    script = {"voices": {"演员": "Kai"}, "cues": [cue]}
+    script = {
+        "voices": {"演员": "Kai"},
+        "by_cut": {"1": {"role": cue["role"], "text": cue["text"]}},
+    }
     fake = SimpleNamespace(ask=lambda *a: a[-1](script))
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test")
     monkeypatch.setattr(
@@ -197,7 +200,7 @@ def test_two_catalog_ids_can_render_the_same_frames_then_dub_at_native_duration(
         )
         < 1 / 48000
     )
-    assert cue["speech_samples"] == 19200
+    assert result["script"]["cues"][0]["speech_samples"] == 19200
 
 
 def test_unseen_and_completed_action_frames_are_omitted_with_an_audit_trail():
@@ -332,3 +335,20 @@ def test_compact_source_decision_accepts_combined_description_and_keeps_real_id(
     assert board["cuts"][0]["visible"] == board["cuts"][0]["purpose"] == "两人翻图纸"
     assert board["cuts"][0]["once"] is False
     assert row[0] == "1/studio:2"
+
+
+def test_dialogue_slots_can_span_cuts_and_leave_silence():
+    board = {"cast": {"甲": "绿", "乙": "红"}, "cuts": [{}] * 5}
+    spoken = {
+        "voices": {"甲": "Moon", "乙": "Kai"},
+        "by_cut": {
+            "4": {"role": "乙", "text": "我看看"},
+            "1": {"role": "甲", "text": "在哪里", "through": 2},
+        },
+    }
+    assert [
+        (c["first"], c["last"]) for c in story.script_slots(spoken, board)["cues"]
+    ] == [(1, 2), (4, 4)]
+    spoken["by_cut"]["1"]["through"] = 4
+    with pytest.raises(ValueError, match="重叠"):
+        story.script_slots(spoken, board)

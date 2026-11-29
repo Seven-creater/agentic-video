@@ -791,6 +791,27 @@ def checked_script(value, board):
     return value
 
 
+def script_slots(value, board):
+    ordered = value["by_cut"]
+    if not isinstance(ordered, dict) or not ordered:
+        raise ValueError("by_cut需要以真实刀号为键，可跳过留白的刀")
+    cues = []
+    for key, row in ordered.items():
+        if not isinstance(key, str) or not key.isdecimal() or key != str(int(key)):
+            raise ValueError("by_cut的键须为画面中的刀号")
+        start = int(key)
+        cues.append(
+            {
+                "first": start,
+                "last": row.get("through", start),
+                "role": row["role"],
+                "text": row["text"],
+            }
+        )
+    cues.sort(key=lambda c: c["first"])
+    return checked_script({"voices": value["voices"], "cues": cues}, board)
+
+
 def dub_picture(s, model, scout, selected, args):
 
     import numpy as np
@@ -810,6 +831,7 @@ def dub_picture(s, model, scout, selected, args):
             "roles": c["roles"],
             "kind": c["kind"],
             "seconds": round(c["frames"] / 30, 2),
+            "suggested_characters": max(1, int(c["frames"] / 30 * 3.5)),
         }
         for i, c in enumerate(cuts, 1)
     ]
@@ -820,24 +842,26 @@ def dub_picture(s, model, scout, selected, args):
     retry = None
     for _ in range(5):
         script = model.ask(
-            "write-to-picture",
+            "write-to-visible-slots",
             "现在才写剧本。依据已经剪好且已静音检验的画面，创作自然、口语化的中文对白。按当前能看见的人物、物件和行动改写原片的节奏，保留委托的主要变化；有问答时让双方的短句能接得住；不声称画面刚发生未出现的动作。收在有表演的一拍。无须填满画面，不规定句数，允许停顿；同一句可以跨连续多刀。充分利用可用说话时间，别塞长句。按每秒约3.5至4个汉字预留表演时间，短镜优先合并；台词只写实际要读的话，不写角色名、括号及舞台指令。"
             "按无声观众确实看见的动作来写。导演的设想若与观众描述冲突，以可见动作和站位为准。可以把问答配成试探，不可凭台词宣布画面没有的行动或后果。说话尽量对着相应演员的开口或对方的聆听，群像中不要把陪同者算成说话人。"
-            '如果提供实测超长反馈，只缩短超长句或并用空余画面，避免无关改写。返回 {"voices":{"角色":"Ethan/Moon/Kai/Cherry/Serena 中一个"},"cues":[{"first":1,"last":2,"role":"角色","text":"一句对白"}]}，刀号从1计。',
+            "每刀最多起一句，不需要每刀开口。只在适合开口的刀号写短句，同一个刀号不能写两次。如果turn未过，收在可以看得见的疑问、迟疑或沉默。一句质问不等于画面已经证明有假，避免宣布未演出的后果。实测超长时缩短相应句。"
+            '返回 {"voices":{"角色":"Ethan/Moon/Kai/Cherry/Serena中一个"},"by_cut":{"起始刀号":{"role":"角色","text":"短句"}}}。若一句跨刀，可在该句增加整数through表示末刀；其中间不能起另一句。',
             {
-                "brief": scout["brief"],
+                "story": scout.get("creative_intent") or scout["brief"],
                 "actors": board["cast"],
                 "creative_request": scout.get("creative_intent"),
                 "silent_viewer": [
                     o["observation"] for o in selected["review"].get("blind", [])
                 ],
+                "turn": selected["review"].get("turn"),
                 "uncertain": selected["review"].get("missing"),
                 "locked_picture": rows,
                 "ending": board["ending"],
                 "omissions": board["omit"],
                 "length_feedback": retry,
             },
-            lambda v: checked_script(v, board),
+            lambda v: script_slots(v, board),
         )
         edit = {
             "cast": {r: {"voice": v} for r, v in script["voices"].items()},
