@@ -144,11 +144,25 @@ SPECS = {
                     },
                 },
             },
+            'cuts': {
+                'type': 'array',
+                'description': '按顺序的扁平剪辑表；每行写所属句号。与lines二选一。',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'line': {'type': 'integer'},
+                        'shot': STRING,
+                        'focus': STRING,
+                        'position': NUMBER,
+                    },
+                    'required': ['line', 'shot', 'focus', 'position'],
+                },
+            },
             'reason': STRING,
             'gap': STRING,
             'evidence': STRINGS,
         },
-        ['cast', 'lines', 'reason', 'gap'],
+        ['cast', 'reason', 'gap'],
     ),
     'recut': (
         '按句号只换画面，自动保留配音、对白和选角。一次可改不相邻的句子。offsets 和 focus 与 edit 相同。',
@@ -573,12 +587,29 @@ class Tools:
             raise ValueError('该次运行中没有此观察记录')
         return json.loads(path.read_text())
 
-    def do_lock_redub(self, cast, lines, reason, gap, evidence=None):
+    def do_lock_redub(
+        self, cast, lines=None, reason='', gap='', evidence=None, cuts=None
+    ):
         from .redub import fit_to_recording, resolve_timeline
 
         clock = self.s.get('redub_clock')
         if not clock:
             raise ValueError('请先绑定固定配音及其逐句帧数')
+        if (cuts is None) == (lines is None):
+            raise ValueError('请提交 cuts（逐刀句号）或 lines（逐句数组）其中一种')
+        if cuts is not None:
+            if not isinstance(cuts, list):
+                raise ValueError('cuts 应为按时间排列的镜头列表')
+            lines = [[] for _ in clock['lines']]
+            previous = 1
+            for cut in cuts:
+                if not isinstance(cut, dict):
+                    raise TypeError('每刀须填 line、shot、focus、position')
+                number = cut.get('line')
+                if type(number) is not int or not previous <= number <= len(lines):
+                    raise ValueError('line 须为按顺序的录音句号')
+                previous = number
+                lines[number - 1].append({k: v for k, v in cut.items() if k != 'line'})
         rows = self.s.db.execute(
             "SELECT result FROM events WHERE tool='scene' AND status='done'"
         )

@@ -47,6 +47,33 @@ class FixedDubClockTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '共 9 帧'):
             fit_to_recording([[picks[0][0]]], clock, sources)
 
+    def test_flat_native_tool_call_locks_the_same_line_clock(self):
+        from omni_story.agent.tools import Tools
+
+        clock = {
+            'lines': [
+                {'line': 1, 'role': '甲', 'frames': 30},
+                {'line': 2, 'role': '乙', 'frames': 20},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as folder, Session(folder) as s:
+            with s.db:
+                s.put('redub_clock', clock)
+            s.call('scene', {}, lambda: {'shots': [{'shot': 's:1', 'seconds': 2}]})
+            t = Tools(s)
+            args = {
+                'cast': {'甲': '白色', '乙': '蓝色'},
+                'reason': '同一对人',
+                'gap': '',
+                'cuts': [
+                    {'line': 1, 'shot': 's:1', 'focus': '甲', 'position': 0},
+                    {'line': 2, 'shot': 's:1', 'focus': '乙', 'position': 50},
+                ],
+            }
+            self.assertEqual(t.call('lock_redub', args)['frames'], 50)
+            self.assertEqual([v['line'] for v in s.get('redub_timeline')], [1, 2])
+            self.assertEqual(t.call('lock_redub', args)['frames'], 50)
+
     def test_fixed_recording_is_pinned_on_resume(self):
         with tempfile.TemporaryDirectory() as directory:
             audio = Path(directory) / 'sound.wav'

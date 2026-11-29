@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+from copy import deepcopy
 from pathlib import Path
 
 from omni_story.agent.orchestrator import bind
@@ -26,6 +27,24 @@ def conversation(session, server, brief, catalog, clock):
     functions = {
         row['name']: row for row in api.descriptions() if row['name'] in available
     }
+    roles = list(dict.fromkeys(row['role'] for row in clock['lines']))
+    lock = deepcopy(functions['lock_redub'])
+    functions['lock_redub'] = lock
+    lock['description'] = (
+        '锁定整片。cuts按时间给每个镜头的句号、shot、画面主体、段内相对位置，不用算帧数。同一句可以给两三刀。'
+    )
+    props = lock['inputSchema']['properties']
+    props.pop('lines')
+    props['cast'] = {
+        'type': 'object',
+        'properties': {r: {'type': 'string'} for r in roles},
+        'required': roles,
+    }
+    props['cuts']['items']['properties']['focus'] = {
+        'type': 'string',
+        'enum': roles + ['双人', '货品'],
+    }
+    lock['inputSchema']['required'].append('cuts')
     functions['catalog'] = {
         'name': 'catalog',
         'description': '按页读所有场景的地点和动作。可选第1或第2页。',
@@ -54,8 +73,8 @@ def conversation(session, server, brief, catalog, clock):
         {
             'role': 'user',
             'content': '请从整座素材库自己选合适场景，让同一对演员承接这段固定配音。'
-            '场所要合适，最好有来有回。原剧情、原对白和情绪可以不同。想看可先试剪。'
-            '用 lock_redub 交全片。可用 position 0~100 挑段内较早/较晚位置，每句可给多镜。'
+            '场所要合适，最好有来有回。原剧情、原对白和情绪可以不同。可以比较几个候选并试看原镜。一旦找到能交片的同一对人，就锁片。'
+            '用 lock_redub 交全片。cuts 是扁平数组，每刀填 line、shot、focus、position。例如第1句可给顾客一刀再给听者一刀。focus 只写角色名、双人或货品；position 0~100。'
             '场面需求 '
             + encode(brief)
             + '。录音的句号、说者和帧数 '
@@ -69,6 +88,13 @@ def conversation(session, server, brief, catalog, clock):
             session.put('selection_brief', brief)
     key = os.environ['Z_AI_API_KEY']
     for turn in range(25):
+        if turn == 18:
+            messages.append(
+                {
+                    'role': 'user',
+                    'content': '优先完成剪辑。已有合适素材时，请直接用 lock_redub 提交。',
+                }
+            )
         request = {
             'model': 'glm-5.3-flash',
             'messages': messages,
