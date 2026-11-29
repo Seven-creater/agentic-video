@@ -36,6 +36,18 @@ python -m omni_story.agent.visual_story \
 
 同一委托、参考和素材库可用原命令续跑。运行目录的 `selected-picture.json` 保存每轮补选与盲看记录，`visual-story-result.json` 给出视频路径和逐句配音时间。
 
+## 已选场景的对白剪辑循环
+
+从已完成的 `visual_story` 会话开始。第一阶段锁定音轨，第二阶段允许按实际配音长度改台词、声画剪点和停顿。两个阶段均限于原场景已看过的源画面，每个候选都实渲染，并分别静音、带声审看。重进同一运行目录可读取已完成的模型、语音及渲染回执。
+
+```bash
+python -m omni_story.agent.edit_loop --parent "$VISUAL_STORY_RUN" --run "$EDIT_RUN" --rounds 2
+python -m omni_story.agent.edit_loop_eval --run "$EDIT_RUN" --server "$SERVER_CONFIG" --per-round
+python -m omni_story.agent.edit_loop_export --result "$EDIT_RUN/result.json" --out "$DELIVERY" --font "$CJK_FONT"
+```
+
+`result.json` 保存原版、循环内选中的两版、每轮修改和用量。`audit/result.json` 和 `audit/per-round.json` 保存独立换序结果。双顺序不一致时保留分歧，由创作者看片。需要区分反馈与多次尝试的作用时，运行 `python -m omni_story.agent.edit_loop_controls --parent "$VISUAL_STORY_RUN" --run "$EDIT_RUN"`。这会另外计费，固定音轨组独立试剪相同次数，放开对白组只试一次。
+
 ## 安装
 
 服务器后台作业需要 Linux。建议 Python 3.13、Node.js 22、FFmpeg/FFprobe 和中文字体。模型连接使用 OpenCode 与官方 GLM 视觉 MCP；TTS 和实际声画审核使用配置的 Qwen 接口，视频处理可用 CPU。
