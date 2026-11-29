@@ -221,6 +221,20 @@ def given_speaker(value, characters):
     return value
 
 
+# GLM's video reader rejected a 0.44 s / 8-frame clip of a one-character line with
+# 400/1210 "视频输入格式/解析错误" (21, INC-20261129-11); a 0.56 s clip passed.
+MIN_UTTERANCE_CLIP_S = 1.0
+
+
+def utterance_window(start, end, total, minimum=MIN_UTTERANCE_CLIP_S):
+    """Clip bounds for one utterance, widened evenly to ``minimum`` inside the source."""
+    span = max(minimum, end - start)
+    lo = max(0.0, start - (span - (end - start))/2)
+    hi = min(total, lo + span) if total else lo + span
+    lo = max(0.0, hi - span)
+    return (start, end) if end - start >= minimum else (round(lo, 3), round(hi, 3))
+
+
 def review_exchange_speakers(source, lines, characters, folder, ask):
     """Blind second reading of timed, on-screen dialogue before casting or dubbing."""
     import subprocess
@@ -235,6 +249,7 @@ def review_exchange_speakers(source, lines, characters, folder, ask):
     if sha256_file(source['path']) != source['sha256']:
         raise ValueError('reference dialogue source changed')
     reviewed = {}
+    total = None
     if eligible:
         from PIL import Image, ImageDraw
         import io
@@ -292,13 +307,17 @@ def review_exchange_speakers(source, lines, characters, folder, ask):
                 if not answer['speaker'] or (original.get('on_screen') and answer['speaker']==original['role']):
                     continue
                 # Trim the one utterance itself. Timecodes from a montage cannot establish a change.
-                interval=[source['sha256'],original['start_s'],original['end_s']]
+                if total is None:
+                    total=float(subprocess.check_output(['ffprobe','-v','error','-show_entries','format=duration',
+                        '-of','csv=p=0',source['path']],timeout=30).decode().strip() or 0)
+                lo,hi=utterance_window(original['start_s'],original['end_s'],total)
+                interval=[source['sha256'],lo,hi]
                 clip=folder_path/(json_sha(interval)[:24]+'.mp4')
                 if not clip.is_file():
                     with tempfile.TemporaryDirectory(dir=folder_path) as tmp:
                         video=Path(tmp)/'utterance.mp4'
-                        subprocess.run(['ffmpeg','-nostdin','-v','error','-ss',str(original['start_s']),
-                            '-i',source['path'],'-t',str(original['end_s']-original['start_s']),'-an',
+                        subprocess.run(['ffmpeg','-nostdin','-v','error','-ss',str(lo),
+                            '-i',source['path'],'-t',str(hi-lo),'-an',
                             '-vf','scale=640:-2,fps=18','-c:v','libx264','-crf','23','-threads','1',
                             '-y',str(video)],check=True,capture_output=True,timeout=60)
                         video.replace(clip)
@@ -308,8 +327,13 @@ def review_exchange_speakers(source, lines, characters, folder, ask):
                             or not isinstance(v.get('cue'),str) or not v['cue'].strip()):
                         raise ValueError('填给定角色名或null，写片中实际动作')
                     return v
-                prompt=('这是原片里单独一句话实际发声的完整秒段。逐帧看开头和结尾，谁真的动嘴说这句话？'
-                        '若只见听者、回忆或嘴部不清，speaker填null。别从台词猜身份。'
+                if (lo,hi)==(original['start_s'],original['end_s']):
+                    head='这是原片里单独一句话实际发声的完整秒段。逐帧看开头和结尾，谁真的动嘴说这句话？'
+                else:
+                    a,b=original['start_s']-lo,original['end_s']-lo
+                    head=(f'这是原片里单独一句话的秒段，前后各补了少量画面；这句话只在本段第{a:.2f}至{b:.2f}秒发声。'
+                          '只看这段时间内谁真的动嘴说这句话，补出来的前后画面不算。')
+                prompt=(head+'若只见听者、回忆或嘴部不清，speaker填null。别从台词猜身份。'
                         '只返回 {"speaker":"角色名或null","cue":"外观及实际嘴部变化"}。'
                         +json.dumps(dict(roster=characters,utterance=original['text']),ensure_ascii=False))
                 num=eligible.index(original)+1

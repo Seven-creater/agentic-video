@@ -522,6 +522,33 @@ def test_reference_exchange_rechecks_the_real_line_without_prior_speaker(tmp_pat
     assert result[4]['speaker'] == 'stayer' and result[5]['speaker'] is None
 
 
+def test_a_too_short_utterance_clip_is_widened_and_the_spoken_seconds_are_named(tmp_path):
+    # 21: GLM rejected a 0.44 s clip of the one-character line "谁" with 400/1210.
+    import hashlib
+    import subprocess
+    from pathlib import Path
+    from omni_story.library.reference_dialogue import review_exchange_speakers, utterance_window
+
+    assert utterance_window(3.0,4.5,10.0)==(3.0,4.5)
+    assert utterance_window(5.0,5.4,10.0)==(4.7,5.7)
+    assert utterance_window(0.1,0.5,10.0)==(0.0,1.0) and utterance_window(9.7,9.9,10.0)==(9.0,10.0)
+    path = tmp_path/'reference.mp4'
+    subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=c=red:s=96x54:r=12:d=3',
+                    '-c:v','libx264','-threads','1',str(path)],check=True)
+    source = dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    rows = [dict(line_id=1,start_s=1.3,end_s=1.7,text='Who',kind='speech',role='a',on_screen=False)]
+    seen = {}
+    def watch(name, prompt, validate, media, *, image=False):
+        if image:
+            return validate(dict(rows=[dict(tag='D1',speaker='b',listeners=['a'],frames=['D1.1','D1.3'],cue='mouth')]))
+        seen.update(prompt=prompt, duration=float(subprocess.check_output(['ffprobe','-v','error','-show_entries',
+                    'format=duration','-of','csv=p=0',media]).decode()))
+        return validate(dict(speaker='b',cue='mouth opens'))
+    result = review_exchange_speakers(source,rows,dict(a='long hair',b='short hair'),tmp_path,watch)
+    assert result[1]['speaker'] == 'b'
+    assert seen['duration'] >= 0.95 and '第0.30至0.70秒' in seen['prompt']
+
+
 def test_unusable_pick_after_watching_falls_back_to_the_backup_named_in_the_same_pick(tmp_path,monkeypatch):
     import json
     from omni_story.library.material_browser import MaterialBrowser
