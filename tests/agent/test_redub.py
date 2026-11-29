@@ -1,11 +1,11 @@
-import unittest
 import tempfile
+import unittest
 import wave
 from pathlib import Path
-from omni_story.agent.session import Session
-from omni_story.library.media import sha256_file
 
 from omni_story.agent.redub import bind_recording, resolve_timeline
+from omni_story.agent.session import Session
+from omni_story.library.media import sha256_file
 
 
 class FixedDubClockTests(unittest.TestCase):
@@ -38,8 +38,14 @@ class FixedDubClockTests(unittest.TestCase):
             with wave.open(str(audio), 'wb') as w:
                 w.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
                 w.writeframes(bytes(96000))
-            line = dict(line=1, role='甲', start_frame=0, end_frame=30, frames=30)
-            clock = dict(lines=[line], frames=30, audio_sha=sha256_file(audio))
+            line = {
+                'line': 1,
+                'role': '甲',
+                'start_frame': 0,
+                'end_frame': 30,
+                'frames': 30,
+            }
+            clock = {'lines': [line], 'frames': 30, 'audio_sha': sha256_file(audio)}
             with Session(Path(directory) / 'run') as session:
                 bind_recording(session, clock, audio)
             with Session(Path(directory) / 'run') as session:
@@ -52,6 +58,7 @@ class FixedDubClockTests(unittest.TestCase):
 
     def test_preview_uses_locked_clock_and_can_resume(self):
         from unittest.mock import Mock
+
         from omni_story.agent import media
         from omni_story.agent.tools import Tools
 
@@ -81,34 +88,45 @@ class FixedDubClockTests(unittest.TestCase):
                 'aac',
                 audio,
             )
-            clock = dict(
-                lines=[dict(line=1, role='甲', start_frame=0, end_frame=30, frames=30)],
-                frames=30,
-                audio_sha=sha256_file(audio),
-            )
+            clock = {
+                'lines': [
+                    {
+                        'line': 1,
+                        'role': '甲',
+                        'start_frame': 0,
+                        'end_frame': 30,
+                        'frames': 30,
+                    }
+                ],
+                'frames': 30,
+                'audio_sha': sha256_file(audio),
+            }
             with Session(root / 'run') as session:
                 bind_recording(session, clock, audio)
                 with session.db:
                     session.put(
                         'redub_timeline',
                         [
-                            dict(
-                                line=1,
-                                speaker='甲',
-                                shot='s:1',
-                                focus='甲',
-                                offset=0,
-                                frames=30,
-                                start_frame=0,
-                                end_frame=30,
-                            )
+                            {
+                                'line': 1,
+                                'speaker': '甲',
+                                'shot': 's:1',
+                                'focus': '甲',
+                                'offset': 0,
+                                'frames': 30,
+                                'start_frame': 0,
+                                'end_frame': 30,
+                            }
                         ],
                     )
                 t = Tools(session)
                 t.footage = Mock()
-                t.footage.shot.return_value = dict(
-                    shot='s:1', source=str(src), start=0, source_sha=sha256_file(src)
-                )
+                t.footage.shot.return_value = {
+                    'shot': 's:1',
+                    'source': str(src),
+                    'start': 0,
+                    'source_sha': sha256_file(src),
+                }
                 preview = t.call('preview', {})
                 self.assertEqual(preview['frames'], 30)
                 self.assertTrue(preview['full_decode'])

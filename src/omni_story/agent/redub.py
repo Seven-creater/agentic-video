@@ -48,16 +48,16 @@ def resolve_timeline(plan, clock, shots):
             if cut.get('focus') not in allowed:
                 raise ValueError(f'{key} 的画面主体应为 {sorted(allowed)} 之一')
             result.append(
-                dict(
-                    line=slot['line'],
-                    speaker=slot['role'],
-                    shot=key,
-                    focus=cut['focus'],
-                    offset=offset,
-                    frames=n,
-                    start_frame=cursor,
-                    end_frame=cursor + n,
-                )
+                {
+                    'line': slot['line'],
+                    'speaker': slot['role'],
+                    'shot': key,
+                    'focus': cut['focus'],
+                    'offset': offset,
+                    'frames': n,
+                    'start_frame': cursor,
+                    'end_frame': cursor + n,
+                }
             )
             remaining -= n
             cursor += n
@@ -68,6 +68,7 @@ def resolve_timeline(plan, clock, shots):
 
 def bind_recording(session, clock, audio):
     from omni_story.library.media import sha256_file
+
     from .media import duration
 
     if sha256_file(audio) != clock.get('audio_sha'):
@@ -102,7 +103,9 @@ def bind_recording(session, clock, audio):
 
 def render_locked(session, footage):
     from pathlib import Path
+
     from omni_story.library.media import sha256_file
+
     from . import media
     from .session import digest
 
@@ -244,15 +247,15 @@ def render_locked(session, footage):
         raise ValueError('导出帧数与固定录音时钟不符')
     part.replace(film)
     sha = sha256_file(film)
-    return dict(
-        path=str(film),
-        preview=str(film),
-        sha256=sha,
-        preview_sha256=sha,
-        full_decode=True,
-        seconds=media.duration(film),
-        lines=len(clock['lines']),
-        shots=len(cuts),
-        frames=clock['frames'],
-        cuts=cuts,
-    )
+    return {
+        'path': str(film),
+        'preview': str(film),
+        'sha256': sha,
+        'preview_sha256': sha,
+        'full_decode': True,
+        'seconds': media.duration(film),
+        'lines': len(clock['lines']),
+        'shots': len(cuts),
+        'frames': clock['frames'],
+        'cuts': cuts,
+    }
