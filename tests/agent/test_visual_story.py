@@ -216,3 +216,22 @@ def test_unseen_and_completed_action_frames_are_omitted_with_an_audit_trail():
         (3, "omitted"),
         (4, "omitted"),
     ]
+
+
+def test_reopening_accepts_a_real_unseen_shot_and_retains_the_model_choice():
+    from types import SimpleNamespace
+
+    available = {
+        "wide": {"unseen": [["wide:2", "抬头"]]},
+        "near": {"unseen": [["near:5", "侧脸"]]},
+    }
+    pins = []
+    model = SimpleNamespace(ask=lambda *args: args[-1]({"ids": ["near:5", "wide"]}))
+    assert story.choose_ids(model, "reopen", "", {}, available, 2, pins) == [
+        "near",
+        "wide",
+    ]
+    assert pins == ["near:5"]
+    unknown = SimpleNamespace(ask=lambda *args: args[-1]({"ids": ["near:7"]}))
+    with pytest.raises(ValueError):
+        story.choose_ids(unknown, "reopen", "", {}, available, 2, pins)

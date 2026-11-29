@@ -18,9 +18,18 @@ from .session import Session, digest
 from .tools import Tools
 
 
-def choose_ids(model, stage, task, payload, allowed, limit):
+def choose_ids(model, stage, task, payload, allowed, limit, requested_shots=None):
     def check(value):
-        return checked_ids(value["ids"], allowed, 1, min(limit, len(allowed)))
+        ids = value["ids"]
+        if requested_shots is None:
+            return checked_ids(ids, allowed, 1, min(limit, len(allowed)))
+        owners = {
+            k: site for site, options in allowed.items() for k, _ in options["unseen"]
+        }
+        checked_ids(ids, set(allowed) | owners.keys(), 1, limit)
+        sites = list(dict.fromkeys(owners.get(k, k) for k in ids))
+        requested_shots[:] = [k for k in ids if k in owners]
+        return sites
 
     return model.ask(stage, task + ' 返回 {"ids":["输入中的编号"]}。', payload, check)
 
@@ -251,6 +260,8 @@ def inspect_options(s, tools, model, scout, sites, sources, seen, feedback=None)
         },
         select,
     )
+    if feedback and feedback.get("requested_shots"):
+        selected = list(dict.fromkeys(feedback["requested_shots"] + selected))[:20]
     # Neighbouring clips are grouped for viewing; shot/time boundaries travel with the pixels.
     groups = []
     for sid in sites:
@@ -571,6 +582,7 @@ def adapt_pictures(s, tools, model, scout):
             available = {k: v for k, v in available.items() if v["unseen"]}
             if not available:
                 break
+            requested = []
             sites = choose_ids(
                 model,
                 "reopen-search",
@@ -578,7 +590,10 @@ def adapt_pictures(s, tools, model, scout):
                 {"need": feedback, "available": available},
                 available,
                 2,
+                requested,
             )
+            if requested:
+                feedback = {**feedback, "requested_shots": requested}
         extra = inspect_options(
             s, tools, model, scout, sites, sources, evidence, feedback
         )
