@@ -159,7 +159,7 @@ class Footage:
                 regions.append({'x': x1, 'y': y1, 'w': x2 - x1, 'h': y2 - y1})
         return list({digest(r): r for r in regions}.values())
 
-    def scene(self, sid, page=1):
+    def scene(self, sid, page=1, fact_lookup=None):
         rows = list(self.parts(sid).values())
         offset = max(0, (int(page) - 1) * 12)
         return {
@@ -177,6 +177,11 @@ class Footage:
                     'people': r['people'],
                     'action': r['action'][:75],
                     'speech': r['speech'][:40],
+                    **(
+                        {'experience': hits}
+                        if fact_lookup and (hits := fact_lookup(r))
+                        else {}
+                    ),
                 }
                 for i, r in enumerate(rows[offset : offset + 12], offset + 1)
             ],

@@ -33,6 +33,7 @@ class Session:
         with self.lock('schema'), self.db:
             self.db.executescript("""
                 CREATE TABLE IF NOT EXISTS state (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS experience_offers (ref TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at REAL NOT NULL,
                     tool TEXT NOT NULL, args TEXT NOT NULL, status TEXT NOT NULL, result TEXT,
                     received_at REAL, finished_at REAL);

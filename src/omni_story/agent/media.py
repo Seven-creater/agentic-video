@@ -222,7 +222,7 @@ def dub_lines(root, edit, shots):
 
 
 def ass_text(lines):
-    header = '''[Script Info]
+    header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1280
 PlayResY: 720
@@ -231,7 +231,7 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 Style: Film,Noto Sans CJK SC,43,&H00FFFFFF,&H00FFFFFF,&H00121212,&H66000000,-1,0,0,0,100,100,0,0,1,3,0,2,45,45,42,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-'''
+"""
 
     def stamp(frame):
         cs = round(frame * 100 / 30)
@@ -313,7 +313,9 @@ def render(root, edit, shots, speech):
             n = shot_frames(frames, len(keys), j)
             dest = folder / f'shot_{i}_{j}.mp4'
             offset = line['offsets'][j] if 'offsets' in line else 0
-            available = shot['end'] - shot['start'] - offset if offset else shot['seconds']
+            available = (
+                shot['end'] - shot['start'] - offset if offset else shot['seconds']
+            )
             graph = masked_graph(1280, 720, shot['masks'], available)
             graph += f';[picture]fps=30,tpad=stop_mode=clone:stop_duration={n / 30 + 0.1:.4f},format=yuv420p[v]'
             ff(
@@ -441,3 +443,58 @@ def render(root, edit, shots, speech):
     }
     write_json(receipt, value)
     return value
+
+
+def audition(root, config, cuts, stage):
+    """View the proposed source intervals in order, without dialogue or story cues."""
+    key = digest(
+        [(s['source_sha'], s['start'] + off, n, s['masks']) for s, off, n in cuts]
+    )
+    folder = root / 'auditions' / key
+    folder.mkdir(parents=True, exist_ok=True)
+    clip = folder / 'silent.mp4'
+    if not clip.exists():
+        names = []
+        for i, (shot, offset, frames) in enumerate(cuts):
+            name = f'part{i}.mp4'
+            names.append(f"file '{name}'")
+            graph = masked_graph(640, 360, shot['masks'], frames / 30)
+            ff(
+                '-ss',
+                shot['start'] + offset,
+                '-i',
+                shot['source'],
+                '-filter_complex',
+                graph + ';[picture]fps=30,format=yuv420p[v]',
+                '-map',
+                '[v]',
+                '-an',
+                '-frames:v',
+                frames,
+                '-c:v',
+                'libx264',
+                '-threads',
+                '2',
+                folder / name,
+            )
+        (folder / 'parts.txt').write_text('\n'.join(names) + '\n')
+        ff(
+            '-f',
+            'concat',
+            '-safe',
+            '1',
+            '-i',
+            'parts.txt',
+            '-c',
+            'copy',
+            'silent.part.mp4',
+            cwd=folder,
+        )
+        (folder / 'silent.part.mp4').replace(clip)
+    question = (
+        '只描述实际看到的地点、双方位置、手上物件和依次发生的动作。看不清请标明。'
+        if stage == 'scene'
+        else '只按先后描述画面中各人的外观、嘴是否可见，谁先张开、合上或保持原状。'
+        '微笑、眨眼和身体移动分别记录；分辨不了就说看不清。'
+    )
+    return view(root, config, clip, 0, duration(clip), question)

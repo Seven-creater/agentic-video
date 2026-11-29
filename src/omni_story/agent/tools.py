@@ -5,7 +5,7 @@ from pathlib import Path
 
 from omni_story.library.media import sha256_file
 
-from . import media
+from . import experience, media
 from .footage import Footage
 
 STRING = {'type': 'string'}
@@ -54,8 +54,40 @@ SPECS = {
     ),
     'story': (
         '记录你从原片看出的角色、对白作用、事件递进、要保留的结尾。',
-        {'card': STRING},
+        {'card': STRING, 'main_goal': STRING, 'flexible': STRINGS},
         ['card'],
+    ),
+    'decide': (
+        '保存本次选场或选对白段的选择、依据与缺口。evidence 可引用本次收到的经验或试剪观察编号。',
+        {
+            'stage': STRING,
+            'choice': STRING,
+            'reason': STRING,
+            'rejected': STRING,
+            'pending': STRING,
+            'evidence': STRINGS,
+        },
+        ['stage', 'choice', 'reason'],
+    ),
+    'audition': (
+        '将1至3个真实源区间按顺序剪成无声小样，独立描述画面。stage 填 scene 或 dialogue，offset 是段内秒，frames 是30fps帧数。',
+        {
+            'stage': STRING,
+            'clips': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'shot': STRING,
+                        'offset': NUMBER,
+                        'frames': {'type': 'integer'},
+                    },
+                    'required': ['shot', 'offset', 'frames'],
+                    'additionalProperties': False,
+                },
+            },
+        },
+        ['stage', 'clips'],
     ),
     'search': (
         '用简短中文关键词检索动画全库。可多次查询空间关系、动作、人数和地点。',
@@ -63,8 +95,8 @@ SPECS = {
         ['query'],
     ),
     'scene': (
-        '查看场景内能实际剪的 shot 编号、人物、动作、口型与时长。每页12条。',
-        {'scene_id': STRING, 'page': {'type': 'integer'}},
+        '查看场景内能剪的 shot 编号、人物、动作、口型与时长。每页12条。可指定 stage 为 scene 或 dialogue。',
+        {'scene_id': STRING, 'page': {'type': 'integer'}, 'stage': STRING},
         ['scene_id'],
     ),
     'edit': (
@@ -124,7 +156,7 @@ SPECS = {
     ),
     'finish': ('导出当前已预览版本，记录选择理由。', {'reason': STRING}, ['reason']),
     'skill': (
-        '读取按需剪辑经验。name选 reference、cast、cut、dialogue、review。',
+        '读取按需剪辑经验。name选 scene、dialogue、reference、cast、cut、review。',
         {'name': STRING},
         ['name'],
     ),
@@ -190,7 +222,17 @@ class Tools:
         )
 
     def do_state(self):
-        keys = ['story', 'notes', 'edit', 'preview', 'final']
+        keys = [
+            'story',
+            'main_goal',
+            'flexible',
+            'decisions',
+            'auditions',
+            'notes',
+            'edit',
+            'preview',
+            'final',
+        ]
         explored = self.s.db.execute(
             "SELECT args FROM events WHERE tool='scene' AND status='done' ORDER BY id"
         ).fetchall()
@@ -198,6 +240,9 @@ class Tools:
             **{k: self.s.get(k) for k in keys},
             'dubbed': bool(self.s.get('speech')),
             'recent': self.s.recent(),
+            'decision_context': self._context(
+                'dialogue' if self.s.get('edit') else 'scene'
+            ),
             'seen_scenes': list(
                 dict.fromkeys(json.loads(row[0])['scene_id'] for row in explored)
             ),
@@ -207,11 +252,122 @@ class Tools:
             ],
         }
 
+    def _context(self, stage):
+        snap = self.s.get('experience')
+        if not snap:
+            return {}
+        goal = self.s.get('main_goal') or self.s.get('story') or ''
+        hints = experience.context(snap, stage, goal)
+        refs = [c['ref'] for c in hints['cases']]
+        if hints.get('skill'):
+            refs.append(hints['skill']['ref'])
+        self._offer(refs)
+        return {
+            'stage': stage,
+            'goal': goal[:360],
+            'flexible': self.s.get('flexible', []),
+            **hints,
+        }
+
+    def _offer(self, refs):
+        self.s.db.executemany(
+            'INSERT OR IGNORE INTO experience_offers VALUES (?)', ((r,) for r in refs)
+        )
+
+    def do_decide(self, stage, choice, reason, pending='', evidence=None, rejected=''):
+        if stage not in experience.STAGES or not all(
+            isinstance(x, str) for x in (choice, reason, pending, rejected)
+        ):
+            raise ValueError('请给出有效阶段、方案、理由和待查问题')
+        if (
+            not choice.strip()
+            or not reason.strip()
+            or max(map(len, (choice, reason, pending, rejected))) > 800
+        ):
+            raise ValueError('决定或理由为空或过长')
+        refs = [] if evidence is None else evidence
+        if (
+            not isinstance(refs, list)
+            or len(refs) > 12
+            or any(not isinstance(r, str) for r in refs)
+        ):
+            raise ValueError('evidence 须为本次收到的依据编号列表')
+        for ref in refs:
+            if self.s.db.execute(
+                'SELECT 1 FROM experience_offers WHERE ref=?', (ref,)
+            ).fetchone():
+                continue
+            if (
+                experience.SHA.fullmatch(ref)
+                and (self.s.root / 'vision' / ref / 'received.json').is_file()
+            ):
+                continue
+            offered = [
+                r[0]
+                for r in self.s.db.execute(
+                    'SELECT ref FROM experience_offers ORDER BY rowid DESC LIMIT 12'
+                )
+            ]
+            observed = [a['observation_id'] for a in self.s.get('auditions', [])]
+            raise ValueError(
+                f'尚未在本次会话收到该依据：{ref[:100]}。请原样复制本次收到的编号：'
+                + ', '.join(observed + offered)
+            )
+        decisions = self.s.get('decisions', {})
+        decisions[stage] = {
+            'choice': choice,
+            'reason': reason,
+            'rejected': rejected,
+            'pending': pending,
+            'evidence': refs,
+        }
+        self.s.put('decisions', decisions)
+        return decisions[stage]
+
+    def do_audition(self, stage, clips):
+        if (
+            stage not in experience.STAGES
+            or not isinstance(clips, list)
+            or not 1 <= len(clips) <= 3
+        ):
+            raise ValueError('每次选择一个阶段，并按顺序给 1 到 3 段画面')
+        cuts = []
+        for item in clips:
+            if not isinstance(item, dict) or set(item) != {'shot', 'offset', 'frames'}:
+                raise ValueError('每段填写 shot、offset、frames')
+            shot = self.footage.shot(item['shot'])
+            offset, n = item['offset'], item['frames']
+            if (
+                type(offset) not in (float, int)
+                or not math.isfinite(offset)
+                or offset < 0
+                or type(n) is not int
+                or not 5 <= n <= 90
+                or offset + n / 30 > shot['end'] - shot['start'] + 1e-7
+            ):
+                raise ValueError('入点及帧数须落在原素材内，每段5至90帧')
+            cuts.append((shot, offset, n))
+        result = media.audition(self.s.root, self.config, cuts, stage)
+        item = {
+            'stage': stage,
+            'clips': clips,
+            'observation_id': result['observation_id'],
+            'observation': result['observation'][:500],
+        }
+        self.s.put('auditions', (self.s.get('auditions', []) + [item])[-4:])
+        return dict(result, clips=clips)
+
     def do_notes(self, text):
         self.s.put('notes', str(text)[-8000:])
         return {'saved': True}
 
     def do_skill(self, name):
+        if name in experience.STAGES:
+            active = self._context(name).get('skill')
+            if active:
+                return active
+            if name == 'scene':
+                return SKILLS['cast']
         return SKILLS[name]
 
     def do_reference(self):
@@ -294,7 +450,7 @@ class Tools:
                 self.s.put('reference_views', reference_views + [item['id']])
         return result
 
-    def do_story(self, card):
+    def do_story(self, card, main_goal=None, flexible=None):
         if not str(card).strip():
             raise ValueError('故事卡为空')
         views = self.s.get('reference_views', [])
@@ -302,15 +458,42 @@ class Tools:
             raise ValueError(
                 '目前只有听写。用 look(target="reference", question=...) 看原始参考片，再结合画面写故事卡。'
             )
+        if main_goal is not None and (
+            not isinstance(main_goal, str) or not 0 < len(main_goal.strip()) <= 360
+        ):
+            raise ValueError('main_goal 请简短描述静音观众应看懂的主要变化')
+        if flexible is not None and (
+            not isinstance(flexible, list)
+            or len(flexible) > 12
+            or any(not isinstance(x, str) or not 0 < len(x) <= 160 for x in flexible)
+        ):
+            raise ValueError('flexible 请列出可替代的动作或道具')
+        self.s.put('main_goal', main_goal)
+        self.s.put('flexible', flexible or [])
         self.s.put('story_evidence', views)
         self.s.put('story', str(card))
-        return {'saved': True}
+        return {'saved': True, 'decision_context': self._context('scene')}
 
     def do_search(self, query):
         return self.footage.search(query)
 
-    def do_scene(self, scene_id, page=1):
-        return self.footage.scene(scene_id, page)
+    def do_scene(self, scene_id, page=1, stage=None):
+        stage = (
+            ('dialogue' if self.s.get('edit') else 'scene') if stage is None else stage
+        )
+        if stage not in experience.STAGES:
+            raise ValueError('stage 须为 scene 或 dialogue')
+        snap = self.s.get('experience')
+        if not snap:
+            return self.footage.scene(scene_id, page)
+        result = self.footage.scene(
+            scene_id, page, lambda shot: experience.shot_facts(snap, shot)
+        )
+        self._offer(
+            f['ref'] for row in result['shots'] for f in row.get('experience', [])
+        )
+        result['decision_context'] = self._context(stage)
+        return result
 
     def do_recall(self, observation_id):
         if (
