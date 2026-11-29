@@ -112,3 +112,19 @@ class MotionEditingTests(unittest.TestCase):
                         model.ask('rank', '选择', brief, lambda d: d['pick']), 'x'
                     )
                 self.assertEqual(post.call_count, 2)
+
+    def test_unknown_network_outcome_survives_restart_without_double_charge(self):
+        with TemporaryDirectory() as tmp:
+            model = Decisions.__new__(Decisions)
+            model.root = Path(tmp)
+            model.key = 'test'
+            model.model = 'demo'
+            model.url = 'unused'
+            with patch(
+                'omni_story.agent.recorded_edit.http_post', side_effect=TimeoutError
+            ) as post:
+                with self.assertRaisesRegex(RuntimeError, 'HTTP 状态'):
+                    model.ask('rank', '选择', {}, dict)
+                with self.assertRaisesRegex(RuntimeError, '已发送'):
+                    model.ask('rank', '选择', {}, dict)
+            self.assertEqual(post.call_count, 1)

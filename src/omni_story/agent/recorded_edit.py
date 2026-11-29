@@ -50,8 +50,23 @@ class Decisions:
         write_json(folder / 'input.json', messages)
         for attempt in range(5):
             receipt = folder / f'provider-{attempt}.json'
+            submitted = folder / f'submitted-{attempt}.json'
+            network = folder / f'network-{attempt}.json'
             if not receipt.exists():
+                if submitted.exists():
+                    if network.exists() and read(network).get('status') == 429:
+                        continue
+                    raise RuntimeError(
+                        f'{stage}: 已发送但没有可用结果，请核对第 {attempt + 1} 次调用的回执'
+                    )
                 started = time.time()
+                write_json(
+                    submitted,
+                    {
+                        'started_at': started,
+                        'request_sha256': digest([self.model, messages, budget]),
+                    },
+                )
                 try:
                     response = http_post(
                         self.url,
@@ -78,12 +93,12 @@ class Decisions:
                             'seconds': round(time.time() - started, 2),
                         },
                     )
-                    if attempt == 4 or (
-                        status and status < 500 and status not in (408, 429)
-                    ):
-                        raise
-                    time.sleep(2**attempt)
-                    continue
+                    if status == 429 and attempt < 4:
+                        time.sleep(2**attempt)
+                        continue
+                    raise RuntimeError(
+                        f'{stage}: HTTP 状态 {status}，已保存请求回执'
+                    ) from exc
                 for choice in response.get('choices') or []:
                     choice.get('message', {}).pop('reasoning_content', None)
                 write_json(
