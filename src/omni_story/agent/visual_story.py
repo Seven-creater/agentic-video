@@ -398,9 +398,13 @@ def fit_observed_cuts(cuts, evidence, sources):
         # An adjacent repeat, or a replay of an already completed event, provides
         # no new performance. Keep only the remaining continuous tail of the cut.
         for j, (src, a, b, once) in enumerate(played):
-            if src == source["source_sha"] and start < b and a < stop:
-                if once or cut.get("once") or j == len(played) - 1:
-                    start = max(start, b)
+            if (
+                src == source["source_sha"]
+                and start < b
+                and a < stop
+                and (once or cut.get("once") or j == len(played) - 1)
+            ):
+                start = max(start, b)
         if stop - start < 9:
             trims.append(
                 {
@@ -444,11 +448,11 @@ def draft_board(model, brief, evidence, sources, notes):
     def validate(value):
         rows = value["cuts"]
         if not isinstance(rows, list):
-            raise ValueError("cuts应为行数组")
+            raise TypeError("cuts应为行数组")
         cuts = []
         for i, raw in enumerate(rows, 1):
             if not isinstance(raw, list):
-                raise ValueError("每刀按约定顺序填写九栏")
+                raise TypeError("每刀按约定顺序填写九栏")
             row = raw[1:] if len(raw) == len(fields) + 1 and raw[0] == i else raw[:]
             if len(row) != len(fields):
                 raise ValueError("每刀九栏，首栏是素材库镜号")
