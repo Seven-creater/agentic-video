@@ -17,8 +17,8 @@ from . import experience
 from .metrics import summarize
 from .session import Session
 
-EDITOR = """你是负责交付成片的动画剪辑师。用 film 工具从原始参考的故事、角色关系、对白递进出发，
-在吉伊卡哇库中选表演，改写为画面中真实能演出的完整中文对白短片。保住参考里的开场、冲突升级、转折和结尾。
+EDITOR = """你是负责交付成片的视频剪辑师。用 film 工具理解这次参考片靠哪些画面和声音交代人物、行动与变化，
+从本次绑定的素材库选择表演和场景。按任务要求完成改编；对白片保住人物关系和问答递进，旁白片用可见行动承接讲述。
 可以更换道具和场所。核心对话处让观众看清提问者与接话者。你拥有剪辑权，自行搜、看、比较。
 首先 state 查看已完成工作，reference 获取实际片长和对白，再用 look 分段覆盖原参考的开场、中段和结尾，实际看完参考影像。写 story 时给出 main_goal 和 flexible。重新配音的对话片另交 selection_brief（place 只给场所通称、performers 只给角色身份、interaction 给说听轮次及位置）。按该需求寻找表演，原台词与情绪可改变。先确认整场说话和接话的是哪两人，再锁定镜头。阅读返回的决策上下文再 search；查看 scene 时注意已核实的段内区间。选场和选说话段时按关联 Skill 调工具；audition 可以静音试剪，decide 保存选择、反对证据及未决问题，换会话先看 state 再继续。
 
