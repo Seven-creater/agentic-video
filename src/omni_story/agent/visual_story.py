@@ -106,6 +106,7 @@ def scouting(s, tools, model):
     )
     out = {
         "brief": brief,
+        "creative_intent": s.get("creative_intent"),
         "reference_views": [v["observation_id"] for v in views],
         "reference_sha256": tools.manifest["reference_sha256"],
         "library_size": len(tools.footage.scenes),
@@ -544,6 +545,39 @@ def review_picture(s, tools, model, path, brief, expected_cast):
     return {**assessed, "blind": obs, "sha256": sha256_file(path)}
 
 
+def supported_story(model, request, brief, evidence, trials):
+    def validate(value):
+        if (
+            not isinstance(value["beats"], list)
+            or not value["beats"]
+            or not value["ending"]
+        ):
+            raise ValueError("需要有可见依据的段落和最后一拍")
+        for beat in value["beats"]:
+            if not beat["seen"] or not beat["function"]:
+                raise ValueError("每段写清看见什么，以及它能表达什么")
+            checked_ids(beat["shots"], evidence, 1, len(evidence))
+        if not isinstance(value["omit"], list):
+            raise TypeError("列出素材撑不住的段落")
+        return value
+
+    return model.ask(
+        "adapt-to-visible-performances",
+        "前三条无声片仍有误读。回到创作者真正要求的主线，先判断素材能演哪几拍。根据实际观测选能衔接的动作与反应，"
+        "让当事人、共同焦点、疑问或其他目标变化能用画面读出。允许同一对人的相邻场或复用稳定回应，核对外观与站位。"
+        "有歧义的表情不能单独证明相互敌意；无合适表演时提前收在最后一个有依据的动作，不能杜撰事故或新人物。"
+        "不必重复原参考的具体动作、道具、后场和句数。不要写台词。"
+        '返回 {"beats":[{"shots":["实看镜号"],"seen":"谁对谁做什么","function":"这一拍能表达什么"}],"ending":"有表演的最后一拍","omit":["省去的内容"]}。',
+        {
+            "creator": request,
+            "roles": brief["roles"],
+            "evidence": evidence_packet(evidence),
+            "misreadings": [t["review"]["missing"] for t in trials],
+        },
+        validate,
+    )
+
+
 def adapt_pictures(s, tools, model, scout):
     sources = source_rows(tools.footage, scout["shortlist"])
     evidence = {}
@@ -582,6 +616,24 @@ def adapt_pictures(s, tools, model, scout):
             available = {k: v for k, v in available.items() if v["unseen"]}
             if not available:
                 break
+            if len(trials) >= 2:
+                checks = ("relationship", "interaction", "turn")
+                earlier, latest = trials[-2:]
+                earlier_sites = {
+                    c["shot"].split(":")[0] for c in earlier["board"]["cuts"]
+                }
+                stalled = earlier_sites == previous_sites and any(
+                    not earlier["review"][k] and not latest["review"][k] for k in checks
+                )
+                alternate = {
+                    k: v for k, v in available.items() if k not in previous_sites
+                }
+                if stalled and alternate:
+                    available = alternate
+                    feedback = {
+                        **feedback,
+                        "search_reason": "同一场景补看后仍有同一处误读，比较其他场景的一整套表演；保留同一组当事人。只需要等价的可见变化，不用复现原片具体道具或动作。",
+                    }
             requested = []
             sites = choose_ids(
                 model,
@@ -619,6 +671,34 @@ def adapt_pictures(s, tools, model, scout):
             "actual_storyboard": board,
         }
 
+    if len(trials) == 3 and not all(
+        trials[-1]["review"][k] for k in ("relationship", "interaction", "turn")
+    ):
+        request = s.get("creative_intent")
+        support = supported_story(model, request, scout["brief"], evidence, trials)
+        feasible = {
+            "main": request or scout["brief"]["main"],
+            "roles": scout["brief"]["roles"],
+            "beats": support["beats"],
+            "optional": support["omit"],
+            "needs_joint": scout["brief"]["needs_joint"],
+        }
+        board = draft_board(
+            model, feasible, evidence, sources, {"ending": support["ending"]}
+        )
+        path = filmstrip(s.root, board["cuts"], sources)
+        verdict = review_picture(s, tools, model, path, scout["brief"], board["cast"])
+        trial = {
+            "board": board,
+            "picture": str(path),
+            "review": verdict,
+            "new_sources": [],
+            "search_sites": [],
+            "supported_story": support,
+        }
+        trials.append(trial)
+        write_json(s.root / "picture-pass-4.json", trial)
+
     def score(t):
         v = t["review"]
         return (
@@ -628,6 +708,23 @@ def adapt_pictures(s, tools, model, scout):
         )
 
     best = max(trials, key=score)
+    finalists = {str(i): t for i, t in enumerate(trials, 1) if score(t) == score(best)}
+    if len(finalists) > 1:
+        pick = choose_ids(
+            model,
+            "compare-unresolved-cuts",
+            "从同分的实际静音盲看记录里选更能表现创作意图的一版。交易和答话要看到当事人及共同焦点，关系变化可以比原片克制，以能指出具体动作的一版优先。只能按观众实际看见的判断。若均有缺口，仍须保留相应未通过项。",
+            {
+                "creative_request": s.get("creative_intent"),
+                "blind_accounts": {
+                    i: [o["observation"] for o in t["review"]["blind"]]
+                    for i, t in finalists.items()
+                },
+            },
+            finalists,
+            1,
+        )
+        best = finalists[pick[0]]
     selection = {
         "selected": trials.index(best) + 1,
         "unresolved": [
@@ -711,10 +808,16 @@ def dub_picture(s, model, scout, selected, args):
         script = model.ask(
             "write-to-picture",
             "现在才写剧本。依据已经剪好且已静音检验的画面，创作自然、口语化的中文对白。按当前能看见的人物、物件和行动改写原片的节奏，保留委托的主要变化；有问答时让双方的短句能接得住；不声称画面刚发生未出现的动作。收在有表演的一拍。无须填满画面，不规定句数，允许停顿；同一句可以跨连续多刀。充分利用可用说话时间，别塞长句。按每秒约3.5至4个汉字预留表演时间，短镜优先合并；台词只写实际要读的话，不写角色名、括号及舞台指令。"
+            "按无声观众确实看见的动作来写。导演的设想若与观众描述冲突，以可见动作和站位为准。可以把问答配成试探，不可凭台词宣布画面没有的行动或后果。说话尽量对着相应演员的开口或对方的聆听，群像中不要把陪同者算成说话人。"
             '如果提供实测超长反馈，只缩短超长句或并用空余画面，避免无关改写。返回 {"voices":{"角色":"Ethan/Moon/Kai/Cherry/Serena 中一个"},"cues":[{"first":1,"last":2,"role":"角色","text":"一句对白"}]}，刀号从1计。',
             {
                 "brief": scout["brief"],
                 "actors": board["cast"],
+                "creative_request": scout.get("creative_intent"),
+                "silent_viewer": [
+                    o["observation"] for o in selected["review"].get("blind", [])
+                ],
+                "uncertain": selected["review"].get("missing"),
                 "locked_picture": rows,
                 "ending": board["ending"],
                 "omissions": board["omit"],

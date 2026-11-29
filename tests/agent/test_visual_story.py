@@ -235,3 +235,73 @@ def test_reopening_accepts_a_real_unseen_shot_and_retains_the_model_choice():
     unknown = SimpleNamespace(ask=lambda *args: args[-1]({"ids": ["near:7"]}))
     with pytest.raises(ValueError):
         story.choose_ids(unknown, "reopen", "", {}, available, 2, pins)
+
+
+def test_stalled_scene_gets_a_different_site_and_ties_use_blind_evidence(
+    monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+
+    s = SimpleNamespace(root=tmp_path, get=lambda _: "通过动作看懂变化")
+    t = SimpleNamespace(
+        footage=SimpleNamespace(
+            scenes={"a": {"record": "店内"}, "b": {"record": "柜台"}},
+            neighbors=lambda _: [{"scene": "b"}],
+        )
+    )
+    src = {k: {"action": "回应"} for k in ["a:1", "a:2", "a:3", "b:1"]}
+    monkeypatch.setattr(
+        story,
+        "source_rows",
+        lambda f, sites: {k: v for k, v in src.items() if k[0] in sites},
+    )
+    requests = []
+
+    def choose(model, stage, task, payload, available, limit, *rest):
+        if stage == "compare-unresolved-cuts":
+            assert len(payload["blind_accounts"]) == 4
+            return ["3"]
+        requests.append(set(available))
+        return ["a" if len(requests) == 1 else "b"]
+
+    monkeypatch.setattr(story, "choose_ids", choose)
+
+    def inspect(s, t, m, scout, sites, sources, seen, feedback):
+        return {next(k for k in sources if k[0] in sites and k not in seen): {}}
+
+    monkeypatch.setattr(story, "inspect_options", inspect)
+    monkeypatch.setattr(
+        story,
+        "draft_board",
+        lambda m, brief, ev, src, notes: {"cast": {}, "cuts": [{"shot": list(ev)[-1]}]},
+    )
+    monkeypatch.setattr(
+        story, "filmstrip", lambda root, cuts, sources: Path(cuts[0]["shot"])
+    )
+    monkeypatch.setattr(
+        story,
+        "review_picture",
+        lambda *args: {
+            "relationship": True,
+            "interaction": True,
+            "turn": False,
+            "missing": "分歧",
+            "evidence": "双方在场",
+            "blind": [{"observation": "两人对望"}],
+        },
+    )
+    scout = {
+        "shortlist": ["a"],
+        "nominees": [{"id": "a"}, {"id": "b"}],
+        "brief": {"needs_joint": True},
+    }
+    monkeypatch.setattr(
+        story,
+        "supported_story",
+        lambda *a: {"beats": ["对望"], "omit": [], "ending": "停住"},
+    )
+    scout["brief"].update(roles=["甲", "乙"], main="对望")
+    selected = story.adapt_pictures(s, t, None, scout)
+    assert requests == [{"a", "b"}, {"b"}]
+    assert selected["selected"] == 3
+    assert selected["unresolved"] == ["turn"]
