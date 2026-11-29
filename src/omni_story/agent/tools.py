@@ -113,6 +113,16 @@ SPECS = {
         {'scene_id': STRING, 'page': {'type': 'integer'}, 'stage': STRING},
         ['scene_id'],
     ),
+    'neighbors': (
+        '查看同源前后两个真实场景及共有演员、间距和地点。',
+        {'scene_id': STRING},
+        ['scene_id'],
+    ),
+    'inspect_motion': (
+        '从段头复看真实动作，返回可在锁片时引用的起止帧和可复用姿态。',
+        {'shot': STRING},
+        ['shot'],
+    ),
     'edit': (
         '保存或整体替换剪辑。cast 每个角色填 role、actor（场内人物编号或具体外观）、voice（Ethan/Moon/Kai/Cherry/Serena）。若找到3~8秒独立原声，sample 填其 shot 编号用于角色音色。lines 依次填 role、中文短台词、shots（一个或多个完整编号，可用听者反应）。每句按配音实际时长平分给所选镜头，短镜头尾帧延续。可用 offsets 为各镜头选段内入点秒数，默认零。可用 focus 逐镜注明预期画面主体，填已选角色名或 @action（物件、环境等动作）。',
         {'cast': CAST, 'lines': LINES},
@@ -124,7 +134,7 @@ SPECS = {
         ['start', 'lines'],
     ),
     'lock_redub': (
-        '在已绑定的配音时钟上锁定演员和画面。每句一个数组，按录音次序。每刀写shot、段内offset、focus。最后一刀可省frames。也可逐刀只给 shot、focus、position(0至100)，工具在已选镜头内分配帧数。',
+        '在已绑定的配音时钟上锁定演员和画面。每句一个数组，按录音次序。每刀写shot、段内offset、focus。最后一刀可省frames。也可逐刀只给 shot、focus、position(0至100)，工具在已选镜头内分配帧数。需要完整动作时用 inspect_motion 返回的 anchor 编号代替 position。',
         {
             'cast': {'type': 'object', 'additionalProperties': STRING},
             'lines': {
@@ -137,6 +147,7 @@ SPECS = {
                             'shot': STRING,
                             'focus': STRING,
                             'position': NUMBER,
+                            'anchor': STRING,
                             'offset': NUMBER,
                             'frames': {'type': 'integer'},
                         },
@@ -300,6 +311,7 @@ class Tools:
             'decision_context': self._context(
                 'dialogue' if self.s.get('edit') else 'scene'
             ),
+            'motion_shots': list(self.s.get('motion', {})),
             'seen_scenes': list(
                 dict.fromkeys(json.loads(row[0])['scene_id'] for row in explored)
             ),
@@ -554,6 +566,45 @@ class Tools:
         self.s.put('story', str(card))
         return {'saved': True, 'decision_context': self._context('scene')}
 
+    def do_neighbors(self, scene_id):
+        return self.footage.neighbors(scene_id)
+
+    def do_inspect_motion(self, shot):
+        from omni_story.library.contracts import parse_model_json
+
+        from .redub import motion_marks
+
+        saved = self.s.get('motion', {})
+        if shot in saved:
+            return saved[shot]
+        source = self.footage.shot(shot)
+        length = min(60.0, source['seconds'])
+        result = self.do_look(
+            shot,
+            '静音逐帧观察，时间从本段起点0秒计算。哪个角色由什么姿势变到什么姿势、有哪些可清楚看见的交流、'
+            '物件或视线变化？可复用的平稳说者/听者姿态单独写在pose。只返回一个JSON对象 '
+            '{"pose":"角色、位置、朝向和稳定姿态","changes":[{"before":0.0,"after":0.6,"what":"具体变化"}]}。'
+            'before是变化尚未发生的最后时刻，after是新姿势首次成立的时刻，单位秒。至多3处变化。'
+            '只报画面内真实发生的动作；镜头切换或静止不算。看不到变化时changes为空数组。',
+            0,
+            length,
+        )
+        item = {'shot': shot, 'observation_id': result['observation_id']}
+        try:
+            data = parse_model_json(result['observation'])
+            item.update(
+                pose=data['pose'],
+                marks=motion_marks(data, length, result['observation_id']),
+            )
+        except (ValueError, KeyError, TypeError):
+            # A valid visual receipt may be prose. Keep it as context without
+            # manufacturing timed anchors or sending the same video again.
+            item.update(
+                pose=result['observation'][:600], marks=[], timing_unavailable=True
+            )
+        self.s.put('motion', {**saved, shot: item})
+        return item
+
     def do_search(self, query):
         return self.footage.search(query)
 
@@ -614,6 +665,9 @@ class Tools:
             "SELECT result FROM events WHERE tool='scene' AND status='done'"
         )
         shots = {c['shot']: c for (data,) in rows for c in json.loads(data)['shots']}
+        for key, observed in self.s.get('motion', {}).items():
+            if key in shots:
+                shots[key]['marks'] = observed['marks']
         lines = fit_to_recording(lines, clock['lines'], shots)
         timeline = resolve_timeline(
             {'cast': cast, 'lines': lines}, clock['lines'], shots

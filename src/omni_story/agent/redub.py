@@ -3,6 +3,38 @@
 import math
 
 
+def motion_marks(data, seconds, receipt):
+    if not isinstance(data.get('pose'), str) or not isinstance(
+        data.get('changes'), list
+    ):
+        raise TypeError('动作观察缺字段')
+    capacity = math.floor(seconds * 30 + 1e-6)
+    marks = []
+    for change in data['changes'][:3]:
+        if not isinstance(change, dict):
+            continue
+        start, end = change.get('before'), change.get('after')
+        if (
+            type(start) not in (float, int)
+            or type(end) not in (float, int)
+            or not 0 <= start < end <= seconds + 0.05
+            or not isinstance(change.get('what'), str)
+        ):
+            continue
+        first = max(0, math.floor(start * 30) - 3)
+        last = min(capacity, math.ceil(end * 30) + 3)
+        if first < last:
+            marks.append(
+                {
+                    'id': f'{receipt}:{len(marks) + 1}',
+                    'first': first,
+                    'last': last,
+                    'what': change['what'],
+                }
+            )
+    return marks
+
+
 def fit_to_recording(lines, clock, shots):
     """Place the editor's selected pictures inside each recorded line."""
     if not isinstance(lines, list) or len(lines) != len(clock):
@@ -13,19 +45,34 @@ def fit_to_recording(lines, clock, shots):
         try:
             if not isinstance(cuts, list) or not cuts:
                 raise ValueError('缺少画面')
-            if not any('position' in item for item in cuts):
+            if not any('position' in item or 'anchor' in item for item in cuts):
                 output.append(cuts)
                 continue
             sizes = []
+            anchors = []
             for item in cuts:
                 if (
-                    set(item) != {'shot', 'focus', 'position'}
+                    set(item)
+                    not in ({'shot', 'focus', 'position'}, {'shot', 'focus', 'anchor'})
                     or item['shot'] not in shots
                 ):
-                    raise ValueError('相对选段须填已查过的 shot、focus、position')
-                pos = item['position']
+                    raise ValueError('请填已查过的 shot、focus 和 position 或 anchor')
+                pos = item.get('position', 0)
                 if type(pos) not in (int, float) or not 0 <= pos <= 100:
                     raise ValueError('position 范围为 0 至 100')
+                mark = None
+                if 'anchor' in item:
+                    mark = next(
+                        (
+                            m
+                            for m in shots[item['shot']].get('marks', [])
+                            if m['id'] == item['anchor']
+                        ),
+                        None,
+                    )
+                    if mark is None:
+                        raise ValueError('动作证据不属于所选镜头')
+                anchors.append(mark)
                 sizes.append(math.floor(shots[item['shot']]['seconds'] * 30 + 1e-6))
             if (
                 sum(sizes) < slot['frames']
@@ -35,8 +82,12 @@ def fit_to_recording(lines, clock, shots):
                 raise ValueError(
                     f'这句要 {slot["frames"]} 帧，所选 {len(sizes)} 镜共 {sum(sizes)} 帧'
                 )
-            spans = [0] * len(sizes)
-            for _ in range(slot['frames']):
+            spans = [m['last'] - m['first'] if m else 1 for m in anchors]
+            if sum(spans) > slot['frames']:
+                raise ValueError(
+                    f'完整动作及其余分镜至少要 {sum(spans)} 帧，本句仅有 {slot["frames"]} 帧，容不下完整动作'
+                )
+            for _ in range(slot['frames'] - sum(spans)):
                 available = (i for i, n in enumerate(spans) if n < sizes[i])
                 spans[min(available, key=spans.__getitem__)] += 1
             output.append(
@@ -45,9 +96,14 @@ def fit_to_recording(lines, clock, shots):
                         'shot': item['shot'],
                         'focus': item['focus'],
                         'frames': n,
-                        'offset': round((cap - n) * item['position'] / 100) / 30,
+                        'offset': (
+                            min(cap - n, max(0, mark['first'] - 2))
+                            if mark
+                            else round((cap - n) * item['position'] / 100)
+                        )
+                        / 30,
                     }
-                    for item, cap, n in zip(cuts, sizes, spans)
+                    for item, cap, n, mark in zip(cuts, sizes, spans, anchors)
                 ]
             )
         except (KeyError, ValueError, TypeError) as error:
@@ -57,9 +113,11 @@ def fit_to_recording(lines, clock, shots):
     return output
 
 
-def resolve_timeline(plan, clock, shots):
+def resolve_timeline(plan, clock, shots, *, all_roles=None):
     cast = plan.get('cast')
-    roles = {line['role'] for line in clock}
+    roles = (
+        set(all_roles) if all_roles is not None else {line['role'] for line in clock}
+    )
     if (
         not isinstance(cast, dict)
         or set(cast) != roles
@@ -71,7 +129,7 @@ def resolve_timeline(plan, clock, shots):
     lines = plan.get('lines')
     if not isinstance(lines, list) or len(lines) != len(clock):
         raise ValueError(f'请依序提交全部 {len(clock)} 句的镜头')
-    allowed = roles | {'双人', '货品'}
+    allowed = roles | {'双人', '货品', '@action', '@ensemble', '@setting'}
     result = []
     cursor = 0
     for slot, cuts in zip(clock, lines):

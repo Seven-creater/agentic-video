@@ -19,6 +19,7 @@ capture = ["playwright==1.64.0"]
 omni-server = "omni_story.library.server_cli:main"
 omni-hot-video = "omni_story.library.hot_pipeline:main"
 omni-audio = "omni_story.library.visual_audio:main"
+omni-recorded-edit = "omni_story.agent.recorded_edit:main"
 omni-selected-edit = "omni_story.library.selected_edit:main"
 omni-visual-library = "omni_story.library.visual_indexer:main"
 

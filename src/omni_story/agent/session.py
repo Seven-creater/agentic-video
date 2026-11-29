@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-CATALOG_TOOLS = ('search', 'scene')
+CATALOG_TOOLS = ('search', 'scene', 'neighbors')
 
 
 def encode(value):
@@ -70,9 +70,10 @@ class Session:
         with self.lock('catalog' if catalog else 'tool'):
             # Only the previous owner of this lane can have abandoned these calls.
             condition = 'IN' if catalog else 'NOT IN'
+            placeholders = ','.join('?' for _ in CATALOG_TOOLS)
             with self.db:
                 self.db.execute(
-                    f"UPDATE events SET status='interrupted' WHERE status='started' AND tool {condition} (?,?)",
+                    f"UPDATE events SET status='interrupted' WHERE status='started' AND tool {condition} ({placeholders})",
                     CATALOG_TOOLS,
                 )
                 row = self.db.execute(

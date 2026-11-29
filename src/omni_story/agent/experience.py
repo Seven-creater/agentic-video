@@ -14,7 +14,15 @@ from omni_story.library.media import sha256_file
 from .session import digest, encode
 
 STAGES = ('scene', 'dialogue')
-ACTIONS = ('search', 'scene', 'look', 'audition', 'decide')
+ACTIONS = (
+    'search',
+    'scene',
+    'neighbors',
+    'look',
+    'audition',
+    'inspect_motion',
+    'decide',
+)
 SHA = re.compile(r'[0-9a-f]{64}')
 
 

@@ -30,10 +30,63 @@ class Footage:
         if not data:
             raise ValueError('素材库缺少 scene_pick/scenes.json')
         self.scenes = data['scenes']
+        self.default_source = data.get('source_sha256')
         self.people = data['characters']
         self.actors = {
             v['entity_id']: k for k, v in self.people.items() if v.get('entity_id')
         }
+
+    @cached_property
+    def source_order(self):
+        groups = {}
+        for sid, scene in self.scenes.items():
+            source = scene.get('source_sha256') or self.default_source
+            if not source:
+                # Legacy multi-source indices only record identity on observations.
+                sources = {
+                    json.loads(self.observations[w].read_text())['window'][
+                        'source_sha256'
+                    ]
+                    for w in scene['window_ids']
+                    if w in self.observations
+                }
+                source = next(iter(sources)) if len(sources) == 1 else None
+            if source:
+                groups.setdefault(source, []).append(sid)
+        result = {}
+        for ids in groups.values():
+            ids.sort(key=lambda key: (self.scenes[key]['source_start_s'], key))
+            for index, sid in enumerate(ids):
+                result[sid] = (
+                    ids[max(0, index - 1) : index] + ids[index + 1 : index + 2]
+                )
+        return result
+
+    def neighbors(self, sid):
+        if sid not in self.scenes:
+            raise ValueError('未知场景')
+        scene = self.scenes[sid]
+        result = []
+        for key in self.source_order.get(sid, []):
+            other = self.scenes[key]
+            before = other['source_start_s'] < scene['source_start_s']
+            gap = (
+                scene['source_start_s'] - other['source_end_s']
+                if before
+                else other['source_start_s'] - scene['source_end_s']
+            )
+            result.append(
+                {
+                    'scene': key,
+                    'side': 'before' if before else 'after',
+                    'gap_s': round(gap, 3),
+                    'shared_people': sorted(
+                        set(scene['characters']) & set(other['characters'])
+                    ),
+                    'summary': other['record'][:450],
+                }
+            )
+        return result
 
     @cached_property
     def index(self):

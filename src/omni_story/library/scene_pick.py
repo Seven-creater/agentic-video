@@ -43,7 +43,7 @@ def load(root):
     scenes = {s['scene_id']: s for s in data['scenes'] if not s.get('duplicate_of') and s.get('record')}
     if not scenes:
         return None
-    return dict(folder=str(folder), scenes=scenes, characters=data.get('characters', {}))
+    return dict(folder=str(folder), scenes=scenes, characters=data.get('characters', {}), source_sha256=data.get('source_sha256'))
 
 
 def references(route):
