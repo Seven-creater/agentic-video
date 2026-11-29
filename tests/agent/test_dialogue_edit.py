@@ -283,3 +283,11 @@ def test_reviewed_timeline_locks_through_the_public_tool(tmp_path, monkeypatch):
         )
         assert session.get('decisions')['scene']['evidence'] == [ref]
         assert tools.call('finish', {'reason': '看过实际导出'})['sha256'] == sha
+        with session.db:
+            session.put('recut_source', 'previous')
+        old = {'sha256': 'previous'}
+        monkeypatch.setattr(editor, 'read_previous', lambda *a: (cast, old))
+        assert editor.recut(session, tools, None, clock, tmp_path)['sha256'] == sha
+        old['sha256'] = 'another'
+        with pytest.raises(ValueError, match='粗剪已改变'):
+            editor.recut(session, tools, None, clock, tmp_path)

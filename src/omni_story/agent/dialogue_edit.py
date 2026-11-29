@@ -14,7 +14,7 @@ from . import media
 from .session import digest, encode
 
 
-def prepare(session, tools, model, clock, previous):
+def read_previous(session, tools, clock, previous):
     previous = Path(previous).resolve()
     if previous == session.root:
         raise ValueError('请在新的运行目录重剪')
@@ -35,7 +35,7 @@ def prepare(session, tools, model, clock, previous):
             raise ValueError('重剪须沿用同一参考、同一素材库和录音')
         old = state('preview')
         cast = state('redub_cast')
-    return prepare_coverage(session, tools, model, clock, cast, old)
+    return cast, old
 
 
 def prepare_coverage(session, tools, model, clock, cast, old):
@@ -148,8 +148,11 @@ def prepare_coverage(session, tools, model, clock, cast, old):
 
 
 def recut(session, tools, model, clock, previous):
-    prepared = prepare(session, tools, model, clock, previous)
+    cast, old = read_previous(session, tools, clock, previous)
+    if session.get('recut_source') not in (None, old['sha256']):
+        raise ValueError('续跑的粗剪已改变')
     if not session.get('final'):
+        prepared = prepare_coverage(session, tools, model, clock, cast, old)
         finish_recut(session, tools, model, clock, *prepared)
     return tools.call('finish', {'reason': '已对固定录音成片逐段静音复看。'})
 
