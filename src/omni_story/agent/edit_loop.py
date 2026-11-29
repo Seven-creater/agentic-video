@@ -153,15 +153,18 @@ def portion(cuts, start, end):
 def check_action_replay(cuts, limits):
     for source, begin, end in limits.get("protected", []):
         seen = []
-        for cut in cuts:
+        for index, cut in enumerate(cuts, 1):
             origin, start = limits["origins"][cut["shot"]]
             pos = start + cut["offset"]
             a, b = max(begin, pos), min(end, pos + cut["frames"])
             if origin != source or a >= b:
                 continue
-            if any(a < right and b > left for left, right in seen):
-                raise ValueError("一次性动作的同一源帧被重放，可用同角色其他回应片段")
-            seen.append((a, b))
+            for left, right, previous in seen:
+                if a < right and b > left:
+                    raise ValueError(
+                        f"第{index}刀 {cut['shot']} 的段内帧 [{max(a, left) - start},{min(b, right) - start}) 与第{previous}刀重放同一段一次性动作，请换其他源区间"
+                    )
+            seen.append((a, b, index))
 
 
 def compile_patch(raw, state, limits, phase, cast):
