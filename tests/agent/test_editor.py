@@ -174,6 +174,35 @@ s.call('notes',{},change)
         ):
             self.fail('two owners')
 
+    def test_incremental_edits_replay_without_duplicate_lines(self):
+        with self.s.db:
+            self.s.put('story_evidence', ['v'])
+        self.tools.manifest['library'] = '.'
+        cast = [{'role': '卖家', 'actor': 'C1', 'voice': 'Ethan'}]
+        first = {'role': '卖家', 'text': '来看看。', 'shots': ['s1:1']}
+        second = dict(first, text='你挑。')
+        with (
+            patch('omni_story.agent.footage.Footage.__init__', return_value=None),
+            patch('omni_story.agent.footage.Footage.shot', return_value={}),
+        ):
+            self.tools.call('lines', {'start': 1, 'cast': cast, 'lines': [first]})
+            for _ in range(2):
+                result = self.tools.call('lines', {'start': 2, 'lines': [second]})
+                self.assertEqual(result['next_line'], 3)
+        self.assertEqual(self.s.get('edit')['lines'], [first, second])
+
+    def test_recover_only_when_last_step_finished_with_length(self):
+        from omni_story.agent.orchestrator import last_step
+
+        p = self.path / 'agent-1.jsonl'
+        p.write_text(
+            '{"type":"text","part":{"text":"留用摊位"}}\n{"type":"step_finish","part":{"reason":"length"}}\n'
+        )
+        self.assertEqual(last_step(p), ('length', ['留用摊位']))
+        with p.open('a') as f:
+            f.write('{"type":"error"}\n')
+        self.assertEqual(last_step(p), (None, ['留用摊位']))
+
     def test_unknown_tool_does_not_crash_server(self):
         out = io.StringIO()
         serve(

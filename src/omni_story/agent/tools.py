@@ -56,7 +56,7 @@ SPECS = {
         ['query'],
     ),
     'scene': (
-        '查看场景内能实际剪的 shot 编号、人物、动作、口型与时长。每页30条。',
+        '查看场景内能实际剪的 shot 编号、人物、动作、口型与时长。每页12条。',
         {'scene_id': STRING, 'page': {'type': 'integer'}},
         ['scene_id'],
     ),
@@ -64,6 +64,16 @@ SPECS = {
         '保存或整体替换剪辑。cast 每个角色填 role、actor（场内人物编号或具体外观）、voice（Ethan/Moon/Kai/Cherry/Serena）。若找到3~8秒独立原声，sample 填其 shot 编号用于角色音色。lines 依次填 role、中文短台词、shots（一个或多个完整编号，可用听者反应）。每句按配音实际时长平分给所选镜头，短镜头尾帧延续。',
         {'cast': CAST, 'lines': LINES},
         ['cast', 'lines'],
+    ),
+    'lines': (
+        '分段保存台词和剪点。start 为一开始的行号，同一行号重放只覆盖对应行。已有 cast 可省略，首次可填 cast 和前几句。返回下一行号。',
+        {'start': {'type': 'integer'}, 'cast': CAST, 'lines': LINES},
+        ['start', 'lines'],
+    ),
+    'recall': (
+        '按 state 中的观察编号取回已有的完整看片意见。',
+        {'observation_id': STRING},
+        ['observation_id'],
     ),
     'dub': (
         '合成当前台词，原声能用则复用角色音色，否则用所选预设。相同音色与文本复用。返回逐句秒数。',
@@ -136,11 +146,21 @@ class Tools:
         return self.s.call(name, args, execute)
 
     def do_state(self):
-        keys = ['story', 'notes', 'edit', 'viewed', 'preview', 'final']
+        keys = ['story', 'notes', 'edit', 'preview', 'final']
+        explored = self.s.db.execute(
+            "SELECT args FROM events WHERE tool='scene' AND status='done' ORDER BY id"
+        ).fetchall()
         return {
             **{k: self.s.get(k) for k in keys},
             'dubbed': bool(self.s.get('speech')),
             'recent': self.s.recent(),
+            'seen_scenes': list(
+                dict.fromkeys(json.loads(row[0])['scene_id'] for row in explored)
+            ),
+            'observations': [
+                {'target': v['target'], 'id': v['id'], 'summary': v['answer'][:160]}
+                for v in self.s.get('viewed', [])
+            ],
         }
 
     def do_notes(self, text):
@@ -243,6 +263,38 @@ class Tools:
 
     def do_scene(self, scene_id, page=1):
         return self.footage.scene(scene_id, page)
+
+    def do_recall(self, observation_id):
+        if (
+            not isinstance(observation_id, str)
+            or len(observation_id) != 64
+            or any(c not in '0123456789abcdef' for c in observation_id)
+        ):
+            raise ValueError('请输入观察编号')
+        path = self.s.root / 'vision' / observation_id / 'received.json'
+        if not path.is_file():
+            raise ValueError('该次运行中没有此观察记录')
+        return json.loads(path.read_text())
+
+    def do_lines(self, start, lines, cast=None):
+        previous = self.s.get('edit') or {'cast': {}, 'lines': []}
+        rows = previous['lines']
+        start = int(start)
+        if not 1 <= start <= len(rows) + 1:
+            raise ValueError(f'当前有{len(rows)}句，可从第1至{len(rows) + 1}句写入')
+        if isinstance(lines, str):
+            lines = json.loads(lines)
+        if not isinstance(lines, list) or not lines:
+            raise ValueError('请提交一组新台词')
+        cast = (
+            cast
+            if cast is not None
+            else [dict(role=role, **value) for role, value in previous['cast'].items()]
+        )
+        result = self.do_edit(
+            cast, rows[: start - 1] + lines + rows[start - 1 + len(lines) :]
+        )
+        return dict(result, next_line=result['lines'] + 1)
 
     def do_edit(self, cast, lines):
         if not self.s.get('story_evidence'):

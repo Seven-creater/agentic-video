@@ -161,7 +161,7 @@ class Footage:
 
     def scene(self, sid, page=1):
         rows = list(self.parts(sid).values())
-        offset = max(0, (int(page) - 1) * 30)
+        offset = max(0, (int(page) - 1) * 12)
         return {
             'scene': sid,
             'people': {
@@ -171,12 +171,23 @@ class Footage:
             'count': len(rows),
             'page': page,
             'shots': [
-                {k: r[k] for k in ('shot', 'seconds', 'people', 'action', 'speech')}
-                for r in rows[offset : offset + 30]
+                {
+                    'shot': f'{sid}:{i}',
+                    'seconds': r['seconds'],
+                    'people': r['people'],
+                    'action': r['action'][:75],
+                    'speech': r['speech'][:40],
+                }
+                for i, r in enumerate(rows[offset : offset + 12], offset + 1)
             ],
         }
 
     def shot(self, key):
+        if isinstance(key, str) and ':' in key:
+            sid, index = key.split(':', 1)
+            rows = list(self.parts(sid).values())
+            if index.isdecimal() and 1 <= int(index) <= len(rows):
+                return rows[int(index) - 1]
         if not isinstance(key, str) or '/' not in key:
             raise ValueError('请从 scene 的 shots 中选完整 shot 编号')
         rows = self.parts(key.split('/')[0])
