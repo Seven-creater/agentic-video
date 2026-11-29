@@ -305,3 +305,29 @@ def test_stalled_scene_gets_a_different_site_and_ties_use_blind_evidence(
     assert requests == [{"a", "b"}, {"b"}]
     assert selected["selected"] == 3
     assert selected["unresolved"] == ["turn"]
+
+
+def test_compact_source_decision_accepts_combined_description_and_keeps_real_id():
+    from types import SimpleNamespace
+
+    observed = {
+        "studio:2": {
+            "frames": 60,
+            "receipt": "abcdef0123456789",
+            "action": "两人翻图纸",
+            "observation": "同框翻图纸",
+        }
+    }
+    sources = {"studio:2": {"source_sha": "a", "start": 0}}
+    row = ["1/studio:2", 0, 60, "relation", ["甲", "乙"], "图纸", "两人翻图纸", False]
+    raw = {
+        "cast": {"甲": "红衣", "乙": "短发"},
+        "cuts": [row],
+        "ending": "合上图纸",
+        "omit": [],
+    }
+    model = SimpleNamespace(ask=lambda *args, **kw: args[-1](raw))
+    board = story.draft_board(model, {"needs_joint": True}, observed, sources, None)
+    assert board["cuts"][0]["shot"] == "studio:2"
+    assert board["cuts"][0]["visible"] == board["cuts"][0]["purpose"] == "两人翻图纸"
+    assert row[0] == "1/studio:2"
