@@ -17,3 +17,35 @@ def test_line_crosses_two_sources_and_contains_internal_silence():
         align([cue], cuts, pool, 8)
     with pytest.raises(ValueError, match="outside source"):
         align([cue], [dict(cuts[0], offset=19)], pool, 3)
+
+
+def test_changed_source_offset_replaces_film_and_map_on_resume(tmp_path):
+    import json
+    import shutil
+    from ops.agent.render_frozen_dialogue import render
+    from omni_story.agent.source_frames import ff, stream_hash
+    from omni_story.library.media import sha256_file
+    from omni_story.library.state import write_json
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("requires FFmpeg")
+    source, audio = tmp_path / "colors.mp4", tmp_path / "tone.m4a"
+    ff("-f", "lavfi", "-i", "color=red:s=160x90:r=30:d=1",
+       "-f", "lavfi", "-i", "color=blue:s=160x90:r=30:d=1",
+       "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-c:v", "libx264", "-bf", 0, source)
+    ff("-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", audio)
+    pool = {"X": dict(start=0, frames=60, source=str(source), source_sha=sha256_file(source))}
+    cues = [dict(id=1, role="x", text="x", speech=[0, 48000], voiced=list(range(30)))]
+    case = dict(frames=30, audio=str(audio), cues=cues, pool=pool)
+
+    def output(directory, offset):
+        cuts = [dict(shot="X", offset=offset, frames=30)]
+        write_json(directory / "edit.json", dict(cuts=cuts, mapping=align(cues, cuts, pool, 30)))
+        render(case, directory, tmp_path / "cache")
+        mapping = json.loads((directory / "frames.json").read_text())
+        return stream_hash(directory / "film.mp4", "v"), mapping[0]["recording"][0]["source_pts"]
+
+    red = output(tmp_path / "same", 0)
+    blue = output(tmp_path / "same", 30)
+    assert red[0] != blue[0] and red[1] != blue[1]
+    assert blue == output(tmp_path / "fresh", 30)

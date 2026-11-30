@@ -1,5 +1,6 @@
 """Render frame-indexed choices with the frozen AAC and emit original source PTS per frame."""
 import argparse
+import fcntl
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +10,7 @@ from omni_story.agent.frozen_timeline import align
 from omni_story.agent.recorded_edit import read
 from omni_story.agent.session import digest
 from omni_story.library.state import write_json
+from omni_story.library.media import sha256_file
 
 
 from omni_story.agent.source_frames import ff, stream_hash, framecount, native_asset, map_projected
@@ -57,6 +59,12 @@ def archive(data,out,cache):
 
 
 def render(data,folder,cache):
+    with (folder/'.render.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _render_locked(data, folder, cache)
+
+
+def _render_locked(data,folder,cache):
     edit=read(folder/'edit.json')
     assets={}; parts=[];actual=[]
     for cut in edit['cuts']:
@@ -76,19 +84,43 @@ def render(data,folder,cache):
         parts.append(part.resolve())
     (folder/'parts.txt').write_text(''.join(f"file '{p}'\n" for p in parts))
     dest=folder/'film.mp4'
-    if not dest.exists():
-        ff('-f','concat','-safe','0','-i',folder/'parts.txt','-i',data['audio'],'-map','0:v:0','-map','1:a:0',
-           '-c','copy','-movflags','+faststart',dest)
-    if framecount(dest)!=data['frames'] or stream_hash(dest,'a')!=stream_hash(data['audio'],'a'):
-        raise ValueError('Delivery violates frozen audio or frame count')
-    ff('-i',dest,'-f','null','-')
+    receipt_file = folder/'verified.json'
+    audio_hash = stream_hash(data['audio'], 'a')
+    signature = digest(['frozen-remux-v2', [part.name for part in parts],
+                        data['frames'], sha256_file(data['audio'])])
+    previous = read(receipt_file) if receipt_file.exists() else {}
+    if not (dest.exists() and previous.get('signature') == signature
+            and previous.get('output_sha256') == sha256_file(dest)):
+        with TemporaryDirectory(dir=folder) as tmp:
+            pending = Path(tmp)/'film.mp4'
+            ff('-f','concat','-safe','0','-i',folder/'parts.txt','-i',data['audio'],'-map','0:v:0','-map','1:a:0',
+               '-c','copy','-movflags','+faststart',pending)
+            if framecount(pending)!=data['frames'] or stream_hash(pending,'a')!=audio_hash:
+                raise ValueError('Delivery violates frozen audio or frame count')
+            ff('-xerror','-i',pending,'-f','null','-')
+            pending.replace(dest)
     write_json(folder/'frames.json',map_projected(edit['mapping'],actual,edit['cuts']))
-    write_json(folder/'verified.json',dict(frames=data['frames'],aac=stream_hash(dest,'a'),decoded=True))
+    write_json(receipt_file,dict(frames=data['frames'],aac=audio_hash,decoded=True,
+                                 signature=signature,output_sha256=sha256_file(dest)))
+    if data.get('full_frame_subtitles'):
+        from finish_frozen_picture import finish
+        return finish(dest, folder/'film.full.mp4', [c['frames'] for c in edit['cuts']], data['full_frame_subtitles'])
 
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('case',type=Path);parser.add_argument('target',type=Path)
     parser.add_argument('--archive',action='store_true');parser.add_argument('--cache',type=Path,required=True)
+    parser.add_argument('--subtitle-model', type=Path, help='另存全画幅去源字幕版 film.full.mp4，使用本机 LaMa ONNX')
+    parser.add_argument('--ocr-artifact', type=Path, help='可选，绑定冻结成片哈希的 Vision OCR；缺省由 macOS 本地检测')
     args=parser.parse_args()
-    (archive if args.archive else render)(read(args.case),args.target,args.cache)
+    data=read(args.case)
+    if args.ocr_artifact and not args.subtitle_model:
+        parser.error('--ocr-artifact requires --subtitle-model')
+    if args.subtitle_model:
+        if args.archive:
+            parser.error('字幕导出适用于冻结成片')
+        data['full_frame_subtitles']={'model':str(args.subtitle_model)}
+        if args.ocr_artifact:
+            data['full_frame_subtitles']['ocr_artifact']=str(args.ocr_artifact)
+    (archive if args.archive else render)(data,args.target,args.cache)

@@ -4,6 +4,14 @@ from omni_story.agent.first_cut_context import bridge, memories, memory_snapshot
 
 
 class FirstCutContextTest(unittest.TestCase):
+    def test_two_donor_cases_with_equal_relevance_have_stable_order(self):
+        rows = [dict(kind="case", id=k, stage="scene", cues=["交谈"], text=k) for k in ("a", "b")]
+        for order in (rows, list(reversed(rows))):
+            donor = dict(donor="training", donor_reference_sha256="other", library_sha256="index", records=order)
+            snap = memory_snapshot(donor, "target", "index")
+            self.assertEqual([x["ref"] for x in memories(snap, "两个人交谈", {})["previous_cases"]],
+                             ["training/b", "training/a"])
+
     def test_reference_cannot_read_its_own_observations(self):
         donor = {
             "donor": "training",

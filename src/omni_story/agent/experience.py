@@ -162,7 +162,8 @@ def context(snap, stage, goal):
                 )
         if row['kind'] == 'skill':
             skills.append((row['track'] == snap['track'], row['revision'], row))
-    result = {'cases': [v for _, _, v in sorted(cases, reverse=True)[:2]]}
+    cases.sort(key=lambda item: (item[0], item[1], item[2]['ref']), reverse=True)
+    result = {'cases': [case for _, _, case in cases[:2]]}
     if skills:
         rule = max(skills)[2]
         result['skill'] = {'ref': rule['ref'], 'steps': rule['steps']}

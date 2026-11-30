@@ -65,6 +65,7 @@ def run(root, group, server):
     folder = root / group
     folder.mkdir(parents=True, exist_ok=True)
     task = read(root / "task.json")
+    subtitle_finish = task.pop("full_frame_subtitles", None)
     store = Footage(task["library"])
     lib_sha = sha256_file(store.root / "scene_pick/scenes.json")
     ref = read(root / "shared/observation.json")
@@ -224,7 +225,7 @@ def run(root, group, server):
     write_json(folder / "case.json", data)
     target = folder / "editor"
     edit(data, target, "ct11", server)
-    render(data, target, cache)
+    render({**data, "full_frame_subtitles": subtitle_finish}, target, cache)
 
 
 if __name__ == "__main__":
