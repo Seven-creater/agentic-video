@@ -1,0 +1,171 @@
+"""Compare reference briefs for editing with an optional model-directed local reread."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import math
+from pathlib import Path
+
+from media_tools import ff, read, save, sha
+from model_request import Gateway
+
+COMMON = (
+    "你是改编剪辑师。根据参考片和未经核实的带时码转写，为后面从有限素材中选画面、"
+    "按原来的对白或叙述剪辑留记录。保存主要内容、前后在和谁说话、关键问答原话及归属。"
+    "地点、道具和表情可以换。画面切到的脸不一定是声音的来源，字幕也可能跨切。"
+    "看不清写未知。不要预选动画素材。"
+)
+CHECK = (
+    '两个格式都附 checks 数组。若某个说者、人物交接或叙事段存疑且影响后续剪辑，'
+    '自行挑最值得回看的0到2处，每处 {"a":起秒,"b":止秒,"why":"要核实什么"}，'
+    '每段最多8秒。证据够可留空。全片时码从0开始。只输出简洁合法 JSON。'
+)
+BASE = '输出 story（一句话）、beats（按顺序写关系和依据）、voice（按时间记录主要问答，注明说者和对象）。格式有弹性。'
+STRUCT = (
+    '输出 cast、scenes、turns 三个数组。cast 每项含 id、look（稳定外观/声音标志）；'
+    'scenes 每项含 id、a、b、kind（main/insert/other）、people（角色id数组）、'
+    'goal（观众应看懂什么）、evidence（可复看依据）、flex（可由配音或替代画面承担的细节）。'
+    '主要对话对象变化应能读出，插镜单列，场次数自定。turns 每项含 a、b、scene（场次id）、'
+    'text、speaker、listener（角色id或?）、evidence（归属依据或为何未知）。按主要发言顺序写，'
+    '长片可合并同一人的连续话，保住关键问答和转折。秒数用数字。不要求每句拍说者。'
+)
+TOKEN_LIMIT = 4600
+
+
+def compact(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+
+
+def check_interval(item, duration):
+    a, b = item['a'], item['b']
+    if not all(type(x) in (int, float) and math.isfinite(x) for x in (a, b)):
+        raise ValueError('a,b 须为秒数')
+    if not 0 <= a < b <= duration + .001:
+        raise ValueError(f'无效秒区间 {a},{b}，片长 {duration}')
+
+
+def normalize_record(obj, mode, duration):
+    # The 4 fps proxy's last image may extend one sampling interval past the audio.
+    edits = []
+    if mode == 'structured':
+        for item in obj['scenes']:
+            flexible = item.get('flex')
+            if isinstance(flexible, list) and all(isinstance(x,str) for x in flexible):
+                item['flex'] = '、'.join(flexible)
+                edits.append([item.get('id'),'flex-list'])
+            if item.get('flex') == '':
+                item['flex'] = '未知'
+                edits.append([item.get('id'),'flex-unspecified'])
+    fields = ['checks'] if mode == 'summary' else ['checks','scenes','turns']
+    for field in fields:
+        for i,item in enumerate(obj[field]):
+            end = item.get('b')
+            if type(end) in (int,float) and duration < end <= duration + .25:
+                item['b'] = duration
+                edits.append([field,i,'end',end,duration])
+    return edits
+
+
+def validate(obj, mode, duration):
+    checks = obj['checks']
+    if not isinstance(checks, list) or len(checks) > 2:
+        raise ValueError('checks 应为0到2项')
+    for c in checks:
+        check_interval(c, duration)
+        if c['b']-c['a'] > 8.001 or not str(c['why']).strip():
+            raise ValueError('待查区间最多8秒，需给出疑点')
+    if mode == 'summary':
+        if any(not obj.get(k) for k in ('story','beats','voice')):
+            raise ValueError('摘要、关系和对白记录不能为空')
+        return
+    for key in ('cast','scenes','turns'):
+        if not isinstance(obj[key],list) or not obj[key]:
+            raise ValueError(key+' 需要非空数组')
+    def identifiers(rows):
+        ids = {v['id'] for v in rows if isinstance(v.get('id'),str) and v['id'].strip() and v['id'] != '?'}
+        if len(ids) != len(rows):
+            raise ValueError('id 无效或重复')
+        return ids
+    people = identifiers(obj['cast'])
+    scenes = identifiers(obj['scenes'])
+    for actor in obj['cast']:
+        if not isinstance(actor.get('look'),str) or not actor['look'].strip():
+            raise ValueError('缺稳定外观/声线说明')
+    for s in obj['scenes']:
+        check_interval(s, duration)
+        if s['kind'] not in ('main','insert','other') or not isinstance(s['people'],list) or set(s['people'])-people-{'?'}:
+            raise ValueError('场次类别或角色引用错误')
+        if any(not isinstance(s.get(k),str) or not s[k].strip() for k in ('goal','evidence','flex')):
+            raise ValueError('逐场需要目标、证据和可替代项')
+    for t in obj['turns']:
+        check_interval(t, duration)
+        if t['scene'] not in scenes or any(t[k] not in people|{'?'} for k in ('speaker','listener')):
+            raise ValueError('发言引用了无效场次或演员')
+        if any(not isinstance(t.get(k),str) or not t[k].strip() for k in ('text','evidence')):
+            raise ValueError('对白缺少内容或归属证据')
+
+
+def query(gateway, key, prompt, media, mode, duration):
+    error = ''
+    for attempt in range(2):
+        ans = gateway.call(key + ('-format' if attempt else ''), 'glm', prompt+error, media, limit=TOKEN_LIMIT)
+        choice = ans['choices'][0]
+        try:
+            obj = json.loads((choice['message']['content'] or '').strip().removeprefix('```json').removesuffix('```'))
+            transforms = normalize_record(obj, mode, duration)
+            validate(obj, mode, duration)
+            return {'record':obj,'accepted':True,'format_retry':attempt,'normalizations':transforms}
+        except (KeyError,ValueError,AttributeError,TypeError) as exc:
+            error = ' 上次未能读取或校验：'+str(exc)[:210]+'。保留已有证据，修正格式并给完整JSON。'
+    return {'record':None,'accepted':False,'error':error}
+
+
+def run(root, key, folder):
+    source = folder/'reference.mp4'
+    cfg = read(folder/'input.json')
+    duration = cfg['duration']
+    if sha(source) != cfg['proxy_sha']:
+        raise ValueError('视频代理指纹改变')
+    gw = Gateway(root)
+    inputs = compact({'duration':duration,'asr':cfg['asr']})
+    def design(mode):
+        style = BASE if mode=='summary' else STRUCT
+        p = COMMON + style + CHECK + inputs
+        first = query(gw,key+'-'+mode+'-first',p,[source],mode,duration)
+        save(folder/(mode+'-first.json'),first)
+        if not first['accepted']:
+            return
+        checks = first['record']['checks']
+        clips = []
+        if mode=='structured':
+            for i,c in enumerate(checks):
+                dest = folder/f'local-{i}.mp4'
+                ff('-i',source,'-ss',str(c['a']),'-t',str(round(c['b']-c['a'],5)),
+                   '-map','0:v:0','-map','0:a:0','-c:v','libx264','-threads',2,'-preset','veryfast','-c:a','aac',dest)
+                clips.append(dest)
+        review = (COMMON+style+CHECK+'这是第二次核对。下面是你的原记录和原转写；如有局部附件，顺序与原记录的 checks 一致，仍用全片时码。'
+                  '仅在有依据时更正，保留未决项；完整返回最终记录。'+inputs+compact(first['record']))
+        def revision(tag, media):
+            result = query(gw,key+'-'+tag,review,media,mode,duration)
+            if not result['accepted']:
+                result['fallback_to_first']=True
+                result['record']=first['record']
+            save(folder/(tag+'.json'),result)
+        if clips:
+            with ThreadPoolExecutor(2) as pool:
+                futures=[pool.submit(revision,'structured-text',[]),pool.submit(revision,'structured-local',clips)]
+                for f in futures: f.result()
+        else:
+            revision(mode+'-text',[])
+            if mode=='structured':
+                result=read(folder/'structured-text.json')
+                save(folder/'structured-local.json',{**result,'reuse':'no_local_interval_requested'})
+    with ThreadPoolExecutor(2) as pool:
+        futures=[pool.submit(design,m) for m in ('summary','structured')]
+        for f in futures: f.result()
+
+
+if __name__=='__main__':
+    cli=argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('root',type=Path);cli.add_argument('key');cli.add_argument('input_folder',type=Path)
+    args=cli.parse_args()
+    run(args.root,args.key,args.input_folder)
