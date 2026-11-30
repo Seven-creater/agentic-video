@@ -5,6 +5,9 @@ import json
 import os
 from media_tools import inspect, FPS,TOTAL,SPEECH_START,read,save,sha,ff,checked,expand,subrows,render,proxy,pair
 from model_request import Gateway
+from action_io import run_lock
+from request_budget import BudgetExceeded
+from omni_story.agent.tool_contract import parse_call, call_receipts
 
 DECISIONS=6
 VISUAL_READS=4
@@ -38,6 +41,11 @@ def observation(response):
     except ValueError:return {'status':'unstructured','observation':value[:650]}
 
 def execute(root,gateway,group,target,dialogue=None,*,replay=None):
+    with run_lock(root/'runs'/(group+'-'+target)):
+        return run_edit(root,gateway,group,target,dialogue,replay=replay)
+
+
+def run_edit(root,gateway,group,target,dialogue=None,*,replay=None):
     evidence,local=GROUPS[group]
     run=group+'-'+target
     grounded=dialogue is not None and dialogue.grounded
@@ -56,6 +64,9 @@ def execute(root,gateway,group,target,dialogue=None,*,replay=None):
     inputs=root/'input'
     sources=read(inputs/'sources.json')
     clock=read(inputs/'clock.json')
+    if dialogue:
+        from audio_clock import check_clock
+        check_clock(inputs/'line.m4a',clock)
     if dialogue is None:
         title=TARGETS[target]
         total=TOTAL
@@ -79,6 +90,7 @@ def execute(root,gateway,group,target,dialogue=None,*,replay=None):
         versions = [parent]
         decision_limit = len(events) + replay.decision_limit
         watch_limit, token_limit = replay.watch_limit, replay.token_limit
+    gateway.set_budget(run+'-',decision_limit+watch_limit+4,token_limit)
     status='budget_exhausted'
     section_recovery=bool(recover and prior['status']=='token_budget')
     def can_call(reserve=None):
@@ -88,7 +100,11 @@ def execute(root,gateway,group,target,dialogue=None,*,replay=None):
         nonlocal watches
         if watches>=watch_limit or not can_call(reserve):return {'status':'budget','observation':'本次观察额度不足'}
         watches+=1
-        return observation(gateway.call(run+'-'+key,'glm',request+' 简短 JSON，自由描述，不确定就写未知。',media=[film,*extra],limit=reply_limit or (1800 if dialogue else 900)))
+        try:
+            response=gateway.call(run+'-'+key,'glm',request+' 简短 JSON，自由描述，不确定就写未知。',media=[film,*extra],limit=reply_limit or (1800 if dialogue else 900))
+        except BudgetExceeded as err:
+            return {'status':'budget','observation':str(err)}
+        return {**observation(response),'media_sha':sha(film),'sent_frames':inspect_clip_frames(film)}
     latest_observation=versions[-1].get('readback') if versions else None
     def section_read(folder,n):
         records=[]
@@ -101,10 +117,10 @@ def execute(root,gateway,group,target,dialogue=None,*,replay=None):
             save(folder/f'section-{ids[0]}-review.json',result)
             obj=result.get('observation')
             speakers=obj.get('speakers') if isinstance(obj,dict) else None
-            if isinstance(speakers,list) and len(speakers)==len(ids):
+            if result.get('status')=='ok' and isinstance(speakers,list) and len(speakers)==len(ids):
                 records.extend([[i,speaker,'未单评口型'] for i,speaker in zip(ids,speakers)])
                 issues.append(obj.get('fix',''))
-        return {'status':'ok' if len(records)==len(dialogue.lines) else 'partial',
+        return {'status':'ok' if len(records)==len(dialogue.lines) else 'partial','film_sha':sha(folder/'film.mp4'),
                 'observation':{'lines':records,'fix':issues}}
     def dialogue_read(folder,rows,n,*,recovery=False):
         sheet,request=dialogue.review_packet(folder/'film.mp4',folder,rows,cast)
@@ -112,7 +128,7 @@ def execute(root,gateway,group,target,dialogue=None,*,replay=None):
         if not dialogue.complete_review(obs) and not recovery and watches<watch_limit and can_call():
             save(folder/'partial-review.json',obs)
             obs=section_read(folder,n)
-        return obs
+        return {**obs, 'film_sha':sha(folder/'film.mp4'), 'cue_ranges':[v['out'] for v in dialogue.lines]}
     def accept(rows,action,n,obs=None):
         nonlocal current,candidate,latest_observation
         version=len(versions)
@@ -121,10 +137,11 @@ def execute(root,gateway,group,target,dialogue=None,*,replay=None):
         render(root,rows,film,total=total)
         if obs is None:
             view=folder/'preview.mp4';proxy(film,view)
-            if grounded:
+            if dialogue is not None:
                 obs=dialogue_read(folder,rows,n)
             else:
                 obs=watch(f'read{n}','第一次观看。谁在做什么，画面里的态度怎样发展？说清能看见的线索和秒数。若听得清，另写听到了什么。',view)
+        obs={**obs,'film_sha':sha(film)}
         ver={'version':version,'action':action,'cuts':rows,'sha256':sha(film),'readback':obs}
         save(folder/'edit.json',ver)
         versions.append(ver);current=rows;candidate=None;latest_observation=obs
@@ -153,7 +170,7 @@ def execute(root,gateway,group,target,dialogue=None,*,replay=None):
         if current and local and watches<watch_limit:tools.append(TRY)
         if candidate:tools.append(ADOPT)
         state={**base,'时间轴':current or [],'刚试看的备选':candidate and {k:candidate[k] for k in ('left','right','cuts','readback')},
-               '历史':events,'剩余决策':decision_limit-n,'剩余看片':watch_limit-watches}
+               '历史':[{k:v for k,v in e.items() if k!='tool_exchange'} for e in events],'剩余决策':decision_limit-n,'剩余看片':watch_limit-watches}
         if replay is not None:
             replay.prepare_turn(state,tools,len(versions)-1)
         if dialogue:
@@ -161,13 +178,16 @@ def execute(root,gateway,group,target,dialogue=None,*,replay=None):
             state['创作约定']=dialogue.brief
         if grounded:state['本版角色依据']=cast
         message='你是唯一剪辑师。用固定素材和音轨创作一条短片，自行决定画面和剪法。每轮请选择一个工具。所有帧从0起算。只写简短工作意图。'+json.dumps(state,ensure_ascii=False,separators=(',',':'))
-        response=gateway.call(run+f'-decision{n}','glm',message,media=boards,tools=tools,limit=2000)
+        previous=events[-1].get('tool_exchange',[]) if events else []
+        try:
+            response=gateway.call(run+f'-decision{n}','glm',message,media=boards,tools=tools,limit=2000,history=previous)
+        except BudgetExceeded:
+            status='token_budget';break
         calls=response['choices'][0]['message'].get('tool_calls') or []
         event={'turn':n+1,'proposals':len(calls)}
         try:
-            if len(calls)!=1:raise ValueError('本轮需要选一个工具')
-            name=calls[0]['function']['name'];event['tool']=name
-            a=json.loads(calls[0]['function']['arguments']);event['args']=a
+            name,a=parse_call(response['choices'][0],tools)
+            event.update(tool=name,args=a,call_id=calls[0]['id'])
             if name not in [t['function']['name'] for t in tools]:raise ValueError('工具在当前状态不可用')
             if name=='submit_edit':
                 rows=checked(a['cuts'],total,sources)
@@ -204,15 +224,17 @@ def execute(root,gateway,group,target,dialogue=None,*,replay=None):
                 event['result']=accept(candidate['rows'],name,n)
             elif name=='finish':
                 if a['status'] not in ['complete','incomplete'] or (a['status']=='complete' and not current):raise ValueError('交付状态与版本不符')
-                if grounded and a['status']=='complete' and not dialogue.complete_review(latest_observation):
+                valid_read=(latest_observation or {}).get('status')=='ok' and (latest_observation or {}).get('film_sha')==versions[-1]['sha256'] if versions else False
+                if a['status']=='complete' and (not valid_read or (dialogue and not dialogue.complete_review(latest_observation))):
                     raise ValueError('逐句复看没有返回完整记录，无法将此版标作已完成。可重新提交改动或如实以 incomplete 停止。')
                 status=a['status'];event['result']={'kept_version':len(versions)-1}
         except (ValueError,KeyError,TypeError) as err:event['error']=str(err)
+        event['tool_exchange']=call_receipts(response['choices'][0]['message'],event.get('result',{'executed':False,'error':event.get('error')}))
         events.append(event);save(directory/'trace.json',events)
         if name_if(event)=='finish' and 'result' in event:break
     record={'run':run,'group':group,'target':title,'source_evidence':evidence,'local_trial':local,'status':status,
             'versions':len(versions),'final_version':len(versions)-1,'watches':watches,'tokens':used(root,run)}
-    if grounded:record.update(review_checked=dialogue.complete_review(latest_observation),section_recovery=section_recovery)
+    if dialogue:record.update(review_checked=dialogue.complete_review(latest_observation),section_recovery=section_recovery)
     assert record['tokens']<=token_limit
     save(directory/'final.json',record)
     print(run,record['status'],record['versions'],record['tokens'],flush=True)

@@ -21,6 +21,21 @@ def terms(text):
     return features
 
 
+def scene_fields(scene):
+    people, text = scene
+    fields = {}
+    for part in text.split("|"):
+        key, sep, val = part.partition("：")
+        if not sep:
+            key, sep, val = part.partition(":")
+        if sep:
+            fields[key.strip()] = val.strip()
+        elif part.strip():
+            fields.setdefault("原描述", []).append(part.strip())
+    return {"people": people, "fields": fields}
+
+
+
 class Footage:
     def __init__(self, root):
         from omni_story.library.scene_pick import load
@@ -119,6 +134,8 @@ class Footage:
                             'scene': sid,
                             'people': s['characters'],
                             'summary': s['record'][:340],
+                            'fields': {k:val[:140] for k,val in scene_fields([s['characters'],s['record']])['fields'].items()},
+                            'matched_terms': sorted(t for t in query_terms if row[t]),
                         },
                     )
                 )

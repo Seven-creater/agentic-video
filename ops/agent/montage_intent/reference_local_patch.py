@@ -39,6 +39,7 @@ def apply(parent, ranges, changes, duration):
         if not isinstance(new,list) or not new or not str(op.get('why','')).strip():
             raise ValueError('replace 需要区间内的新记录和证据')
         protected=[v for v in turns if not within(v,span)]
+        identities = {}
         for row in new:
             check_interval(row,duration)
             if not within(row,span):
@@ -47,6 +48,11 @@ def apply(parent, ranges, changes, duration):
                 raise ValueError('角色或场次引用无效')
             if any(not isinstance(row.get(k),str) or not row[k].strip() for k in ('text','evidence')):
                 raise ValueError('缺发言或来源说明')
+            ident=(row['a'],row['b'],row['scene'],row['text'].strip())
+            cast_pair=(row['speaker'],row['listener'])
+            if ident in identities:
+                raise ValueError(f'同一句同一区间重复或归属冲突 {ident}。不确定用 ? 并保留候选于 evidence；真实合说在同一条 evidence 标明。')
+            identities[ident]=cast_pair
             if any(v['a']<row['b'] and row['a']<v['b'] for v in protected):
                 raise ValueError('新发言覆盖了横跨边界的受保护原记录，可选 keep')
         turns=protected+new
@@ -63,7 +69,7 @@ def run(root,folder,key):
     if not ranges:
         save(folder/'scoped-local.json',{'accepted':True,'record':p,'reused':True});return
     clips=[folder/f'local-{i}.mp4' for i in range(len(p['checks']))]
-    gw=Gateway(root);err=''
+    gw=Gateway(root);gw.set_budget(key+'-scoped',2,60000);err=''
     prompt=('逐段回看。附件的各自第0秒是下面表里的源a秒；短片只代表长片这些区间。'
             '只核对这些区间内的对白；其余内容由宿主保留。根据字幕、前后动作、声画注明实际说者、听者或?，'
             '缺证据勿硬改。输出 {"changes":[{"block":0,"decision":"keep","turns":[],"why":"..."},'
@@ -74,12 +80,12 @@ def run(root,folder,key):
     for n in range(2):
         ans=gw.call(key+'-scoped'+('-format' if n else ''),'glm',prompt+err,clips,limit=TOKEN_LIMIT)
         try:
-            content=ans['choices'][0]['message']['content'] or ''
-            ops=json.loads(content.strip().removeprefix('```json').removesuffix('```'))['changes']
+            from omni_story.agent.tool_contract import parse_record
+            ops=parse_record(ans['choices'][0])['changes']
             final=apply(p,ranges,ops,cfg['duration'])
             save(folder/'scoped-local.json',{'accepted':True,'record':final,'actions':ops,'ranges':ranges});return
         except (ValueError,KeyError,TypeError,AttributeError) as exc:
-            err=' 本次没有执行，修正参数后再提交：'+str(exc)[:180]
+            err=' 本次没有执行，原草稿='+str(ans['choices'][0]['message'].get('content') or '')+' 错误='+str(exc)
     save(folder/'scoped-local.json',{'accepted':False,'fallback_to_first':True,'record':p,'error':err,'ranges':ranges})
 
 

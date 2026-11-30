@@ -7,6 +7,8 @@ from omni_story.library.media import sha256_file
 
 from . import experience, media
 from .footage import Footage
+from .tool_contract import validate
+from .review_evidence import identified, missing_ranges
 
 STRING = {'type': 'string'}
 NUMBER = {'type': 'number'}
@@ -232,7 +234,7 @@ SPECS = {
         },
         ['start_line', 'end_line'],
     ),
-    'finish': ('导出当前已预览版本，记录选择理由。', {'reason': STRING}, ['reason']),
+    'finish': ('确认当前预览。完整交付需带声复看，证据不足可带缺口结束。', {'reason': STRING, 'status': {'type':'string','enum':['complete','silent_reviewed','incomplete']}}, ['reason']),
     'skill': (
         '读取按需剪辑经验。name选 scene、dialogue、reference、cast、cut、review。',
         {'name': STRING},
@@ -276,7 +278,7 @@ class Tools:
             for k, (d, p, r) in SPECS.items()
         ]
 
-    def call(self, name, args, received_at=None):
+    def call(self, name, args, received_at=None, action_id=None):
         def execute():
             if (
                 not isinstance(name, str)
@@ -291,12 +293,13 @@ class Tools:
                 raise ValueError(
                     f'缺少字段 {missing}，未知字段 {extra}，可用字段 {list(properties)}'
                 )
+            validate({'type':'object','properties':properties,'required':required,'additionalProperties':False}, args)
             if self.s.get('final') and name not in ('state', 'finish', 'skill'):
                 raise ValueError('此片已导出；state 可查询交付回执')
             return getattr(self, 'do_' + name)(**args)
 
         return self.s.call(
-            name if isinstance(name, str) else '<invalid>', args, execute, received_at
+            name if isinstance(name, str) else '<invalid>', args, execute, received_at, action_id=action_id
         )
 
     def do_state(self):
@@ -323,6 +326,7 @@ class Tools:
             'decision_context': self._context(
                 'dialogue' if self.s.get('edit') else 'scene'
             ),
+            'preview_review': self.s.get('preview_review', {}),
             'motion_shots': list(self.s.get('motion', {})),
             'seen_scenes': list(
                 dict.fromkeys(json.loads(row[0])['scene_id'] for row in explored)
@@ -514,6 +518,8 @@ class Tools:
         end = min(limit, start + 60) if end is None else min(limit, float(end))
         if not 0 <= start < end or end - start > 60.01:
             raise ValueError(f'请选择 0 到 {limit:.2f} 之间、最长60秒的片段')
+        if target=='preview':
+            question += '。请以 JSON 回答 {"judgment":"observed 或 unknown","evidence":"能看到或听到的具体依据","answer":"回答原问题"}，证据不足请写 unknown。'
         result = media.view(
             self.s.root,
             self.config,
@@ -536,7 +542,25 @@ class Tools:
             'viewed', ([x for x in views if x['id'] != item['id']] + [item])[-16:]
         )
         if target == 'preview':
-            self.s.put('viewed_preview_sha256', saved['preview_sha256'])
+            revision = saved['preview_sha256']
+            prior = self.s.get('preview_review', {})
+            rows = prior.get('ranges', []) if prior.get('version') == revision else []
+            try:
+                verdict=json.loads(result['observation'].strip().removeprefix('```json').removesuffix('```').strip())
+            except ValueError:
+                verdict={}
+            confirmed=isinstance(verdict,dict) and verdict.get('judgment')=='observed' and identified(verdict.get('evidence')) and identified(verdict.get('answer'))
+            receipt = {**item, 'silent': silent, 'source_offset_seconds': offset,
+                       'status': 'observed' if confirmed else 'unknown',
+                       'media': result.get('media', {})}
+            if receipt['media'].get('has_audio') is False and not silent:
+                receipt['status'] = 'missing_audio'
+            rows = [r for r in rows if r['id'] != item['id']] + [receipt]
+            gaps = missing_ranges(rows, limit)
+            self.s.put('preview_review', {'version': revision, 'ranges': rows, 'unreviewed_seconds': gaps,
+                                          'unreviewed_silent_seconds':missing_ranges(rows,limit,True)})
+            self.s.put('viewed_preview_sha256', None if gaps else revision)
+            result = {**result, 'received': receipt, 'unreviewed_seconds': gaps}
         if target == 'reference':
             reference_views = self.s.get('reference_views', [])
             if item['id'] not in reference_views:
@@ -1016,7 +1040,7 @@ class Tools:
             preview_sha256=preview['preview_sha256'],
         )
 
-    def do_finish(self, reason):
+    def do_finish(self, reason, status='complete'):
         result = self.s.get('final') or self.s.get('preview')
         if (
             not result
@@ -1025,11 +1049,12 @@ class Tools:
         ):
             raise ValueError('需要当前剪辑已成功渲染的预览')
         if not self.s.get('final'):
-            if (
-                not result.get('preview_sha256')
-                or self.s.get('viewed_preview_sha256') != result['preview_sha256']
-            ):
+            if not reason.strip():
+                raise ValueError('需要说明交付依据或尚存缺口')
+            review=self.s.get('preview_review', {})
+            key='unreviewed_silent_seconds' if status=='silent_reviewed' else 'unreviewed_seconds'
+            if status!='incomplete' and (review.get('version') != result.get('preview_sha256') or review.get(key,[None]) or not result.get('preview_sha256')):
                 raise ValueError('请用 look 或 review_cast 观看当前版本的预览再交付')
-            result = dict(result, reason=reason)
+            result = dict(result, reason=reason, status=status, review=review)
             self.s.put('final', result)
         return result

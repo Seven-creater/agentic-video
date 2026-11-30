@@ -17,10 +17,8 @@ def read(path):
     return json.loads(path.read_text())
 
 def save(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix('.writing')
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2))
-    temporary.replace(path)
+    from omni_story.library.state import write_json
+    write_json(path,value)
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -87,14 +85,25 @@ def prepare(root, pool, observations, stems, clock):
 
 def checked(rows, length, sources):
     if not isinstance(rows,list) or not rows: raise ValueError('剪辑表需要至少一刀')
+    from omni_story.agent.tool_contract import Rejected
     pos=0
-    for i,r in enumerate(rows,1):
-        if not isinstance(r,dict) or r.get('source') not in sources: raise ValueError(f'第{i}刀的素材名无效')
-        start,duration=r.get('start'),r.get('frames')
-        if type(start) is not int or type(duration) is not int or duration<=0 or start<0 or start+duration>sources[r['source']]['frames']:
-            raise ValueError(f'第{i}刀源范围越界或刀长无效')
+    issues=[]
+    for i,row in enumerate(rows,1):
+        if not isinstance(row,dict):
+            issues.append({'row':i,'error':'expected_object'});continue
+        source,start,duration=row.get('source'),row.get('start'),row.get('frames')
+        if type(duration) is not int or duration<=0:
+            issues.append({'row':i,'field':'frames','actual':duration});continue
         pos+=duration
-    if pos!=length: raise ValueError(f'所给刀长合计{pos}帧，应为{length}帧')
+        if not isinstance(source,str) or source not in sources:
+            issues.append({'row':i,'field':'source','actual':source});continue
+        frames=sources[source]['frames']
+        if type(start) is not int or not 0<=start<=frames-duration:
+            issues.append({'row':i,'source':source,'source_start':start,'required':duration,'source_total':frames,
+                           'available':max(0,frames-start) if type(start) is int and start>=0 else None,
+                           'allowed_source_start_to_keep_out':[0,frames-duration] if frames>=duration else []})
+    if pos!=length:issues.append({'field':'total_frames','actual':pos,'required':length})
+    if issues:raise Rejected(issues)
     return [{k:r[k] for k in ('source','start','frames')} for r in rows]
 
 def expand(rows):

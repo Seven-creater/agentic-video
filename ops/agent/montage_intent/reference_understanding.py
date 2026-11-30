@@ -96,12 +96,16 @@ def validate(obj, mode, duration):
             raise ValueError('场次类别或角色引用错误')
         if any(not isinstance(s.get(k),str) or not s[k].strip() for k in ('goal','evidence','flex')):
             raise ValueError('逐场需要目标、证据和可替代项')
+    seen_turns=set()
     for t in obj['turns']:
         check_interval(t, duration)
         if t['scene'] not in scenes or any(t[k] not in people|{'?'} for k in ('speaker','listener')):
             raise ValueError('发言引用了无效场次或演员')
         if any(not isinstance(t.get(k),str) or not t[k].strip() for k in ('text','evidence')):
             raise ValueError('对白缺少内容或归属证据')
+        identity=(t['scene'],t['a'],t['b'],t['text'].strip())
+        if identity in seen_turns:raise ValueError(f'对白重复或相互冲突 {identity}。合说或不明可在一行 evidence 中列出。')
+        seen_turns.add(identity)
 
 
 def query(gateway, key, prompt, media, mode, duration):
@@ -110,12 +114,13 @@ def query(gateway, key, prompt, media, mode, duration):
         ans = gateway.call(key + ('-format' if attempt else ''), 'glm', prompt+error, media, limit=TOKEN_LIMIT)
         choice = ans['choices'][0]
         try:
-            obj = json.loads((choice['message']['content'] or '').strip().removeprefix('```json').removesuffix('```'))
+            from omni_story.agent.tool_contract import parse_record
+            obj = parse_record(choice)
             transforms = normalize_record(obj, mode, duration)
             validate(obj, mode, duration)
             return {'record':obj,'accepted':True,'format_retry':attempt,'normalizations':transforms}
         except (KeyError,ValueError,AttributeError,TypeError) as exc:
-            error = ' 上次未能读取或校验：'+str(exc)[:210]+'。保留已有证据，修正格式并给完整JSON。'
+            error = ' 上次未执行。草稿 '+str(choice['message'].get('content') or '')+' 校验 '+str(exc)+'。修正所报项。'
     return {'record':None,'accepted':False,'error':error}
 
 
@@ -126,6 +131,7 @@ def run(root, key, folder):
     if sha(source) != cfg['proxy_sha']:
         raise ValueError('视频代理指纹改变')
     gw = Gateway(root)
+    gw.set_budget(key+'-',12,250000)
     inputs = compact({'duration':duration,'asr':cfg['asr']})
     def design(mode):
         style = BASE if mode=='summary' else STRUCT

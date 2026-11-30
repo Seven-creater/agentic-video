@@ -31,7 +31,9 @@ def reply(request, tools, received_at):
         result = {}
     elif method == 'tools/call':
         try:
-            value = tools.call(params['name'], params.get('arguments', {}), received_at)
+            action_id = (params.get('_meta') or {}).get('action_id')
+            kwargs = {'action_id': action_id} if action_id is not None else {}
+            value = tools.call(params['name'], params.get('arguments', {}), received_at, **kwargs)
             result = {'content': [{'type': 'text', 'text': encode(value)}]}
         except Exception as error:  # noqa: BLE001 -- deliver tool failures without closing the transport.
             result = {
@@ -40,7 +42,7 @@ def reply(request, tools, received_at):
                     {
                         'type': 'text',
                         'text': encode(
-                            {'type': type(error).__name__, 'message': str(error)[:1400]}
+                            {'type': type(error).__name__, 'message': str(error)[:1400], 'issues': getattr(error,'issues',[])}
                         ),
                     }
                 ],

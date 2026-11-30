@@ -10,6 +10,7 @@ from pathlib import Path
 import cv2
 from PIL import Image, ImageDraw
 
+from omni_story.agent.review_evidence import identified
 from experiment import execute
 from media_tools import FPS, audio_hash, expand, ff, inspect, read, save, sha
 from model_request import Gateway
@@ -178,8 +179,8 @@ class Dialogue:
         result=observation.get('observation')
         rows=result.get('lines',[]) if isinstance(result,dict) else []
         return (isinstance(rows,list) and len(rows)==len(self.lines)
-                and all(isinstance(item,list) and len(item)>=2 and str(item[0])==str(i)
-                        and isinstance(item[1],str) and item[1].strip() for i,item in enumerate(rows,1)))
+                and all(isinstance(item,list) and len(item)>=3 and str(item[0])==str(i)
+                        and identified(item[1]) and isinstance(item[2],str) and item[2].strip() for i,item in enumerate(rows,1)))
 
 
 

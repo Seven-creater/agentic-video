@@ -568,7 +568,7 @@ def finish_edit(session, tools, model, context, nominees, clock):
             'reviews': reviews,
         },
     )
-    return tools.call('finish', {'reason': '已复看当前固定配音导出。'})
+    return tools.call('finish', {'status':'silent_reviewed','reason':'已逐段静音复看当前固定配音导出。'})
 
 
 def main():

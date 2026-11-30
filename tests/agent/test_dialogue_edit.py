@@ -282,7 +282,7 @@ def test_reviewed_timeline_locks_through_the_public_tool(tmp_path, monkeypatch):
             shots,
         )
         assert session.get('decisions')['scene']['evidence'] == [ref]
-        assert tools.call('finish', {'reason': '看过实际导出'})['sha256'] == sha
+        assert tools.call('finish', {'status':'silent_reviewed','reason': '看过实际静音导出'})['sha256'] == sha
         with session.db:
             session.put('recut_source', 'previous')
         old = {'sha256': 'previous'}

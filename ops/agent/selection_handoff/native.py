@@ -1,22 +1,108 @@
-from run import root,gateway,read,save
-import json
-from concurrent.futures import ThreadPoolExecutor
-def one(group):
-    loc=root/'23'/group
-    allowed=read(loc/'offered.json')
-    tag=f'seltransfer-n30-r1-23-{group}-windows'
-    original=read(root/'ledger'/tag/'request.json')['prompt']
-    prompt=original.split('。交给后续剪辑最多4个完整窗口')[0]+'。按拟使用顺序选1到4个完整窗口，考虑同一角色连续、前后对话对象可区分。现在直接调用 commit_windows，只提交窗口编号。'
-    spec={'type':'function','function':{'name':'commit_windows','description':'提交剪辑师决定的有序原窗编号供后续实看片。','parameters':{'type':'object','properties':{'ids':{'type':'array','items':{'type':'string','enum':allowed},'minItems':1,'maxItems':4,'uniqueItems':True}},'required':['ids']}}}
-    out=gateway.call(tag+'-native','glm',prompt,tools=[spec],limit=2300)
-    calls=out['choices'][0]['message'].get('tool_calls') or []
-    try:
-        if len(calls)!=1 or calls[0]['function']['name']!='commit_windows':raise ValueError('未收到一次合法原生工具选择')
-        ids=json.loads(calls[0]['function']['arguments'])['ids']
-        if not isinstance(ids,list) or not 1<=len(ids)<=4 or len(ids)!=len(set(ids)) or set(ids)-set(allowed):raise ValueError('无效编号或数量')
-    except (ValueError,TypeError,KeyError) as e:
-        save(loc/'native-failure.json',{'error':str(e)});return
-    save(loc/'native-windows.json',{'picks':[{'id':i} for i in ids],'function':'commit_windows','executed':True})
-if __name__=='__main__':
-    save(root/'native-protocol.json',{'film':'23','inputs':'同一份选窗输入至目录末尾，各用原菜单；动作输出缩为原生函数仅提交1～4个真实编号。','groups':['A','B'],'limit':2300,'attempts':1,'status':'原比较不替换；此为事后接口诊断。已变更调用方式、字段要求、尾部提示、可枚举ID。'})
-    with ThreadPoolExecutor(2) as ex:list(ex.map(one,'AB'))
+"""Commit a handoff with evidence and let GLM see and confirm or revise its receipt."""
+
+import argparse
+from action_io import fn, native_action, compact, run_lock
+from omni_story.agent.tool_contract import call_receipts
+from handoff import check_list
+from run import root, gateway, read, save, brief, catalog
+
+
+def one(film, group):
+    with run_lock(root / film / group):
+        return select(film, group)
+
+
+def select(film, group):
+    folder = root / film / group
+    allowed = read(folder / "offered.json")
+    row = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "enum": allowed},
+            "use": {"type": "string"},
+            "evidence": {"type": "string"},
+        },
+        "required": ["id", "use", "evidence"],
+        "additionalProperties": False,
+    }
+    submit = fn(
+        "commit_windows",
+        "暂存素材组合、用途、依据与缺口",
+        {"picks": {"type": "array", "items": row}, "gap": {"type": "string"}},
+    )
+    stop = fn(
+        "confirm_handoff",
+        "确认当前组合进入剪辑并保留余下缺口",
+        {"reason": {"type": "string", "minLength": 1}},
+    )
+    opts = {
+        k: {
+            n: catalog["windows"][k][n]
+            for n in ("people", "action", "speech", "frames")
+        }
+        for k in allowed
+    }
+    provisional = folder / "windows.json"
+    if provisional.exists():
+        prior = read(provisional)
+    else:
+        drafts = sorted(
+            (root / "ledger").glob(f"handoff-{film}-{group}-windows*/rejected.json")
+        )
+        prior = read(drafts[-1]) if drafts else None
+    msg = (
+        "根据参考、上轮选材草稿和目录选择1至4个可组合的窗口。首次 commit_windows 只暂存。暂存后若愿意把这一组交给剪辑，请调用 confirm_handoff，可带着缺口确认。只有确实要改时再 commit_windows。"
+        + compact(
+            {
+                "reference": brief(film),
+                "scene_plan": read(folder / "scenes.json"),
+                "previous_proposal": prior,
+                "windows": opts,
+            }
+        )
+    )
+    history = []
+    draft = None
+    for i in range(4):
+
+        def verify(name, args):
+            if name == "commit_windows":
+                check_list(args, allowed, 4, ["use", "evidence"], require_gap=True)
+
+        name, args, call = native_action(
+            gateway,
+            f"handoff-{film}-{group}-commit{i}",
+            msg,
+            [submit, stop] if draft else [submit],
+            verify,
+            history=history,
+        )
+        if name == "confirm_handoff":
+            result = {**draft, "confirmed": True, "reason": args["reason"]}
+            save(folder / "native-windows.json", result)
+            return result
+        old_ids = [v["id"] for v in (draft or {}).get("picks", [])]
+        draft = {**args, "confirmed": False}
+        save(folder / "native-draft.json", draft)
+        history = call_receipts(
+            call,
+            {
+                "executed": True,
+                "draft": draft,
+                "same_windows": old_ids == [v["id"] for v in args["picks"]],
+                "scope": "仅暂存，尚未交给剪辑。满意可 confirm_handoff；想换窗口或补证可 commit_windows。",
+                "decisions_left": 3 - i,
+            },
+        )
+    save(
+        folder / "native-windows.json",
+        {**draft, "confirmed": False, "status": "decision_budget"},
+    )
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("film")
+    cli.add_argument("group")
+    a = cli.parse_args()
+    one(a.film, a.group)

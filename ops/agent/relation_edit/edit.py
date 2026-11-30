@@ -1,129 +1,849 @@
-from concurrent.futures import ThreadPoolExecutor
+"""Single GLM search, trial, timeline and review loop over a fixed audio clock."""
+
+import argparse
+import os
+import shutil
 from pathlib import Path
-import json,math,re,shutil
-from collections import Counter
-from start import r,old,lib,gw,prefix,compact,ask
-from assets import load_assets,source_note,sample_pages
-from selection_trial import trial_cuts,observe_trial,edit_from_endpoints
-from dialogue_loop import board,indexed_frames
-from media_tools import read,save,sha,ff,render,inspect,proxy,audio_hash
-import cv2
-audio=Path.cwd()/'交付_20261130/双参考候选标准片/声音修订/23_固定音轨_轻配乐.m4a'
-total=round(float(inspect(audio)[0]['duration'])*30)
-MAX_REQUESTS=24;MAX_TOKENS=125000;MAX_REPLANS=2
-def fn(name,desc,props):
- return {'type':'function','function':{'name':name,'description':desc,'parameters':{'type':'object','properties':props,'required':list(props)}}}
-S={'type':'string'};I={'type':'integer'}
-def records(label):
- return [read(f)['response'] for f in (r/'ledger').glob(prefix+'-'+label+'-*/response*.json')]
-def budget(label,final=False):
- vals=records(label); tokens=sum(v.get('usage',{}).get('total_tokens',0) for v in vals)
- return len(vals)<MAX_REQUESTS-(0 if final else 5) and tokens+16000+(0 if final else 27000)<=MAX_TOKENS
-def caller(label):
- def send(key,prompt,media=(),limit=1600,validate=None,final=False):
-  if not budget(label,final):raise RuntimeError('预留成片预算')
-  return ask(label+'-'+key,prompt,media,limit,validate)
- return send
-def tool(label,key,msg,schemas,media=(),final=False,verify=None):
- err=''
- for i in range(3):
-  if not budget(label,final):raise RuntimeError('工具预算已用尽')
-  ans=gw.call(prefix+'-'+label+'-'+key+(f'-fix{i}' if i else ''),'glm',msg+err,media,tools=schemas,limit=2900)
-  try:
-   outs=ans['choices'][0]['message'].get('tool_calls') or [];assert len(outs)==1,'一次选择一个工具'
-   choice=outs[0]['function'];name=choice['name'];assert name in [s['function']['name'] for s in schemas]
-   a=json.loads(choice['arguments'])
-   if verify:verify(name,a)
-   return name,a
-  except (ValueError,TypeError,KeyError,IndexError,AssertionError) as ex:err=' 上次调用未执行：'+str(ex)+ '。请重新给一份完整合法参数。'
- raise RuntimeError(key+' no valid action')
-def time_facts():
- seg=read(Path('/tmp/candidate_gold_1130/23-asr.json'))['segments']
- return [[round(v['source_start_s'],2),round(v['source_end_s'],2),v['text']] for v in seg]
-def active_state(pool,notes):
- return {k:{'frames':v['frames'],'observed':notes[k]} for k,v in pool.items()}
-def trial(label,key,folder,pool,notes,brief,prev=None):
- send=caller(label)
- pages=sample_pages(folder/'sheets',pool)
- msg='从可用素材选三个能试出叙事关系的短镜头：开场、交接、结尾。自行选角；用姿态、对视和剪辑承接对白。每个短镜头不超过60帧且起帧加长度不能越界。目的只在检验画面能否讲清关系。提交 JSON {"cast":"角色外观与所扮身份","anchors":[{"beat":"叙事用途","source":"目录ID","start":0,"frames":30}]}，按上述顺序共3项。'+compact({'参考':brief,'可用素材与实看':active_state(pool,notes),'之前证据与决定':prev})
- def valid(o):
-  trial_cuts(o,pool);return True
- proposal=send(key+'-design',msg,pages,limit=2000,validate=valid)
- def see(n,prompt,path):return send(key+'-part'+str(n),prompt,[path],limit=1000,validate=lambda o:bool(o.get('visible')))
- return observe_trial(folder,proposal,pool,see)
-def prepare_common():
- c=read(r/'common.json');pool=read(r/'initial-pool.json');notes=read(r/'initial-notes.json')
- target=r/'initial-trial'
- state={'reference_sha':sha(old/'reference.mp4'),'audio_sha':sha(audio),'original_windows':list(pool),'limits':{'requests':MAX_REQUESTS,'tokens':MAX_TOKENS,'replans':MAX_REPLANS},'lock_A':'before_shared_trial','lock_B':'after_GLMMakesDecision'}
- save(r/'contract.json',state)
- for label in ['A','B']:
-  folder=r/label;folder.mkdir(exist_ok=True)
-  if label=='A':save(folder/'pool-lock.json',{'source_ids':list(pool),'at':'before_shared_trial'})
- result=trial('common','trial',target,pool,notes,c['reference'])
- save(r/'common-trial.json',result)
-def retrieve(query,nominated,specific):
- def grams(s):
-  return {s[j:j+2] for j in range(len(s)-1) if re.fullmatch('[\u3400-\u9fff]{2}',s[j:j+2])}
- q=grams(query);docs={k:grams(v[1]) for k,v in lib['scenes'].items()};df=Counter(w for d in docs.values() for w in d)
- def score(k):return sum(math.log((len(docs)+1)/(1+df[w])) for w in q&docs[k])
- hits=sorted(docs,key=lambda k:(-score(k),k))[:30]
- ids=list(dict.fromkeys(specific+nominated+hits));return {k:lib['scenes'][k] for k in ids}
-def search(label,idx,act,pool,notes,state,ref,noms,folder):
- send=caller(label);requested=act.get('scenes',[]);target=retrieve(act['gap'],noms,requested)
- def picks(o,opts,hi):return isinstance(o.get('picks'),list) and 1<=len(o['picks'])<=hi and all(i in opts for i in o['picks']) and len(set(o['picks']))==len(o['picks'])
- msg='对照试剪发现的具体缺口，在可回看场次里挑1至4场继续查窗。可重新选角。输出JSON包含 picks 及 why。'+compact({'目标':ref,'缺口':act,'实帧核验':state,'场次':target})
- scenes=send(f'search{idx}-scenes',msg,limit=1700,validate=lambda o:picks(o,target,4))
- opts={k:[v['frames'],str(v['action'])[:200],str(v['speech'])[:90]] for k,v in lib['windows'].items() if k.split(':')[0] in scenes['picks'] and k not in pool}
- if not opts:return {'scenes':scenes,'offered':[],'picks':[]}
- msg='决定新增实际看片的1至4个窗口，以解决试剪的缺口。输出JSON含picks和why。'+compact({'缺口':act,'场次':scenes,'窗口':opts})
- added=send(f'search{idx}-windows',msg,limit=1600,validate=lambda o:picks(o,opts,4))
- sources=load_assets(added['picks']);pool.update(sources)
- for k in sources:notes[k]=source_note(k,send)
- return {'query':act,'scene_offers':list(target),'scenes':scenes,'window_offers':list(opts),'added':added['picks'],'why':added.get('why')}
-def work(label):
- folder=r/label; send=caller(label); c=read(r/'common.json');ref=c['reference'];pool=read(r/'initial-pool.json');notes=read(r/'initial-notes.json');state=read(r/'common-trial.json');noms=[k for p in c['nominations'] for k in p['picks']];events=[]
- for i in range(MAX_REPLANS+1):
-  menus=[fn('commit_pool','结束试拼，按当前选择与实帧证据进入正式剪辑。',{'cast':S,'reason':S})]
-  if i<MAX_REPLANS and budget(label):
-   menus.append(fn('recast_or_recut_trial','更改演员分配、短镜顺序或入点，再看三个位置。',{'change':S}))
-   if label=='B':menus.append(fn('reopen_library','暂缓锁池。按缺口检索全库，可指定已知场次或空数组。',{'gap':S,'scenes':{'type':'array','items':S}}))
-  msg='你是唯一剪辑师。比较参考意图和三段分别返回的可见人物，判断是否要调整。新搭档是否需要露脸、以何种方式呈现由你决定；准确说明证据不足。请选择一个工具。'+compact({'目标':ref,'试剪':state,'余下可试轮数':MAX_REPLANS-i,'候选场次ID':noms,'可用源':list(pool),'之前行动':[(e['tool'],e['args']) for e in events]})
-  def val(n,a):
-   if n=='commit_pool':assert isinstance(a['cast'],str) and isinstance(a['reason'],str)
-   if n=='recast_or_recut_trial':assert a['change']
-   if n=='reopen_library':assert a['gap'] and isinstance(a['scenes'],list) and all(k in lib['scenes'] for k in a['scenes'])
-  if not budget(label):events.append({'tool':'budget_stop','args':{'reason':'保留正式剪辑额度'}});break
-  name,act=tool(label,'decision'+str(i),msg,menus,verify=val);event={'tool':name,'args':act};events.append(event);save(folder/'decisions.json',events)
-  if name=='commit_pool':break
-  try:
-   if name=='reopen_library':event['retrieval']=search(label,i,act,pool,notes,state,ref,noms,folder);save(folder/'decisions.json',events)
-   state=trial(label,'trial'+str(i),folder/f'trial{i}',pool,notes,ref,{'previous':state,'requested':act});event['trial_sha']=state['trial_sha256']
-  except RuntimeError as ex:
-   if '预算' not in str(ex):raise
-   event['interrupted']=str(ex);break
-  save(folder/'decisions.json',events)
- if label=='B':save(folder/'pool-lock.json',{'source_ids':list(pool),'at':'after_trials','decisions':len(events)})
- assert set(read(folder/'pool-lock.json')['source_ids'])==set(pool)
- save(folder/'decisions.json',events);save(folder/'last-trial.json',state)
- inputs=folder/'input';inputs.mkdir(exist_ok=True)
- shutil.copyfile(audio,inputs/'line.m4a');save(inputs/'sources.json',pool)
- pages=sample_pages(folder/'sheets',pool)
- props={'source':{'type':'string','enum':list(pool)},'start':I,'end':I};edl=fn('submit_timeline','按顺序列出完整时间轴。end 是该刀在成片中的绝对结束帧（不含），start 是素材中的起帧。',{'cast':S,'cuts':{'type':'array','items':{'type':'object','properties':props,'required':list(props)}},'reason':S})
- context={'参考':ref,'ASR仅作定位，不清楚处以参考画面和原声为准':time_facts(),'成片总帧':total,'fps':30,'素材实看':active_state(pool,notes),'最后试剪证据':state,'决定':[(a['tool'],a['args']) for a in events]}
- def valid(n,a):edit_from_endpoints(a['cuts'],total,pool)
- msg='用固定原声剪成完整的对白片。自行决定镜头、节奏与说听视角，优先让当前发言者归属可读、换搭档看得清。优先落实通过试剪验证的关系；若改变设计请给出理由。最后一刀结束帧必须是总帧。只调用一次 submit_timeline。'+compact(context)
- _,args=tool(label,'edl',msg,[edl],pages,True,valid);rows=edit_from_endpoints(args['cuts'],total,pool)
- render(folder,rows,folder/'v0.mp4',total=total);proxy(folder/'v0.mp4',folder/'review.mp4')
- review=send('self-review','独立看自己这条带声片。按先后描述搭档、换人点、收尾两人，以及能辨认的问答归属，注明疑点和时间。'+compact(ref),[folder/'review.mp4'],limit=1800,final=True)
- keep=fn('finish','按当前版本交付，记录满意点与不足。',{'reason':S})
- name,decision=tool(label,'finish','依据实际整片观察，自主选择保留现片，或提交一份完整的替换剪辑表。写清改动证据。'+compact({'目标与素材':context,'当前时间轴':args,'整片复看':review}),[keep,edl],pages,True,lambda n,a:valid(n,a) if n=='submit_timeline' else a['reason'])
- final=folder/'v0.mp4';finalrows=rows
- if name=='submit_timeline':
-  finalrows=edit_from_endpoints(decision['cuts'],total,pool);final=folder/'v1.mp4';render(folder,finalrows,final,total=total)
- result={'file':str(final),'sha256':sha(final),'cuts':finalrows,'first':args,'self_review':review,'last_action':name,'last_args':decision,'budget_tokens':sum(a['usage']['total_tokens'] for a in records(label)),'model_calls':len(records(label))}
- assert result['budget_tokens']<=MAX_TOKENS and result['model_calls']<=MAX_REQUESTS
- save(folder/'frozen.json',result);print(label,'frozen',result['budget_tokens'],name,flush=True)
-if __name__=='__main__':
- prepare_common()
- with ThreadPoolExecutor(2) as ex:list(ex.map(work,['A','B']))
- save(r/'freeze.json',{k:read(r/k/'frozen.json') for k in ['A','B']})
+from action_io import compact, fn, native_action, UnresolvedDraft, run_lock
+from dialogue_loop import board, indexed_frames
+from assets import load_assets, source_note, sample_pages
+from handoff import retrieve, scene_fields
+from selection_trial import (
+    edit_from_endpoints,
+    observe_trial,
+    trial_cuts,
+    local_segments,
+    validate_bindings,
+    reference_roles,
+)
+from start import r, gw, lib, prefix, ask
+from media_tools import read, save, sha, ff, render, audio_hash, expand, subrows
+from request_budget import BudgetExceeded
+from omni_story.agent.review_evidence import identified
+from omni_story.agent.tool_contract import call_receipts
+
+S = {"type": "string", "minLength": 1}
+I = {"type": "integer", "minimum": 0}
+A = {"type": "array", "items": S}
+
+
+def fixed_clock(audio):
+    from audio_clock import check_clock
+
+    return check_clock(audio, read(Path(os.environ["DIALOGUE_CLOCK"])))
+
+
+def source_overlaps(cuts, sources):
+    offsets = []
+    issues = []
+    pos = 0
+    for i, c in enumerate(cuts, 1):
+        info = sources[c["source"]]
+        ident = info.get("source_sha", c["source"])
+        start = round(info.get("origin_seconds", 0) * 30) + c["start"]
+        end = start + c["frames"]
+        for j, prior, lo, hi, out in offsets:
+            a, b = max(start, lo), min(end, hi)
+            if prior == ident and a < b:
+                issues.append(
+                    {
+                        "cuts": [j, i],
+                        "source_frames": [a, b],
+                        "out_ranges": [
+                            [out + a - lo, out + b - lo],
+                            [pos + a - start, pos + b - start],
+                        ],
+                    }
+                )
+        offsets.append((i, ident, start, end, pos))
+        pos += c["frames"]
+    return issues
+
+
+def read_window(folder, version, sources, cues, left, right, silent, ask_json, tag):
+    film = folder / f"v{version}.mp4"
+    clip = folder / (tag + ".mp4")
+    proxy_fps = 30 if right - left < 3 else 10
+    ff(
+        "-ss",
+        str(left / 30),
+        "-i",
+        film,
+        "-t",
+        str((right - left) / 30),
+        "-vf",
+        f"fps={proxy_fps},scale=640:360",
+        *(["-an"] if silent else ["-map", "0:v:0", "-map", "0:a:0", "-c:a", "aac"]),
+        "-threads",
+        2,
+        clip,
+    )
+    relevant = {i: [a, b] for i, (a, b) in enumerate(cues, 1) if a < right and left < b}
+    local_cues = {
+        i: [max(a, left) - left, min(b, right) - left] for i, (a, b) in relevant.items()
+    }
+    msg = (
+        "只看本段实际成片。按编号说明可辨识的说者或未知、同伴和画面依据。允许反应镜。"
+        "报告显著动作是否从头重复和搭档交接是否清楚。本段首帧为0，30帧每秒。依据请在下表对应句子的片段内帧范围中选，左右端分别含和不含。"
+        '输出 {"lines":[{"n":句号,"who":"外观或未知","evidence":"具体所见","out":[起,止]}],"issues":"问题及位置或无"}。'
+        + compact(
+            {
+                "clip_frames": right - left,
+                "fps": 30,
+                "silent": silent,
+                "clip_local_lines": local_cues,
+            }
+        )
+    )
+
+    def valid(obj):
+        rows = obj.get("lines")
+        if not isinstance(rows, list) or len(rows) != len(relevant):
+            raise ValueError(f"需要逐项报告句号 {list(relevant)}")
+        if any(type(v.get("n")) != int for v in rows) or {v["n"] for v in rows} != set(
+            relevant
+        ):
+            raise ValueError("句号缺失或重复")
+        for row in rows:
+            out = row.get("out", [])
+            a, b = local_cues[row["n"]]
+            if (
+                len(out) != 2
+                or any(type(v) != int for v in out)
+                or not a <= out[0] < out[1] <= b
+            ):
+                raise ValueError(f"句{row['n']}的片段内依据范围应落在 {[a, b]}")
+            if not all(
+                isinstance(row.get(k), str) and row[k].strip()
+                for k in ["who", "evidence"]
+            ):
+                raise ValueError("每句须交回观察或未知")
+        return True
+
+    observed = ask_json(tag, msg, [clip], limit=2500, validate=valid)
+    observed = {
+        **observed,
+        "lines": [
+            {**row, "clip_out": row["out"], "out": [left + n for n in row["out"]]}
+            for row in observed["lines"]
+        ],
+    }
+    mapping = expand(read(folder / f"v{version}.json")["cuts"])
+    source_runs = []
+    for index in range(left, right):
+        k, n = mapping[index]
+        if (
+            source_runs
+            and source_runs[-1]["source"] == k
+            and source_runs[-1]["source_end"] == n
+        ):
+            source_runs[-1]["end"] += 1
+            source_runs[-1]["source_end"] += 1
+        else:
+            source_runs.append(
+                dict(
+                    start=index,
+                    end=index + 1,
+                    source=k,
+                    source_start=n,
+                    source_end=n + 1,
+                )
+            )
+    return dict(
+        version=version,
+        film_sha=sha(film),
+        proxy_sha=sha(clip),
+        out=[left, right],
+        silent=silent,
+        proxy_fps=proxy_fps,
+        provider_sampling="unknown",
+        observed=observed,
+        source_ranges=source_runs,
+    )
+
+
+def remaining(cues, reviews, version):
+    pending = []
+    for i, (a, b) in enumerate(cues, 1):
+        spans = []
+        for rec in reviews:
+            if rec["version"] != version or rec["silent"]:
+                continue
+            if any(
+                v["n"] == i and identified(v["who"]) and identified(v["evidence"])
+                for v in rec["observed"]["lines"]
+            ):
+                spans.append((max(a, rec["out"][0]), min(b, rec["out"][1])))
+        end = a
+        for lo, hi in sorted(spans):
+            if lo > end:
+                break
+            end = max(end, hi)
+        if end < b:
+            pending.append(i)
+    return pending
+
+
+def preserved_reviews(reviews, version, film_sha, changed, cues, total):
+    """Carry observable evidence only where the shot and its two boundary frames survive."""
+
+    def intact(a, b):
+        return not any(
+            lo < min(total, b + 1) and max(0, a - 1) < hi for lo, hi in changed
+        )
+
+    carried = []
+    for rec in reviews:
+        if rec["version"] != version:
+            continue
+        a, b = rec["out"]
+        origin = rec.get("original_media") or {
+            "film_sha": rec["film_sha"],
+            "out": [a, b],
+            "version": version,
+        }
+        copy = {
+            **rec,
+            "version": version + 1,
+            "from_version": version,
+            "film_sha": film_sha,
+            "original_media": origin,
+        }
+        if intact(a, b):
+            carried.append(copy)
+            continue
+        for line in rec["observed"]["lines"]:
+            first, last = cues[line["n"] - 1]
+            left, right = max(a, first), min(b, last)
+            if left >= right or not intact(left, right):
+                continue
+            mapping = []
+            for item in rec["source_ranges"]:
+                lo, hi = max(left, item["start"]), min(right, item["end"])
+                if lo < hi:
+                    mapping.append(
+                        {
+                            **item,
+                            "start": lo,
+                            "end": hi,
+                            "source_start": item["source_start"] + lo - item["start"],
+                            "source_end": item["source_end"] - (item["end"] - hi),
+                        }
+                    )
+            carried.append(
+                {
+                    **copy,
+                    "out": [left, right],
+                    "source_ranges": mapping,
+                    "observed": {"lines": [line]},
+                    "inherited_scope": "unchanged_cue_only",
+                }
+            )
+    return carried
+
+
+def freeze_state(folder, state, cues):
+    file = folder / f"v{state['version']}.mp4"
+    save(
+        folder / "frozen.json",
+        {
+            "status": state["status"],
+            "reason": state.get("reason", state.get("gap")),
+            "version": state["version"],
+            "file": str(file) if file.exists() else None,
+            "sha256": sha(file) if file.exists() else None,
+            "pending": remaining(cues, state["reviews"], state["version"]),
+            "cuts": state["cuts"],
+        },
+    )
+
+
+def work(label, resume_rejected=False):
+    with run_lock(r / label):
+        return run_edit(label, resume_rejected)
+
+
+def run_edit(label, resume_rejected=False):
+    folder = r / label
+    folder.mkdir(parents=True, exist_ok=True)
+    inputs = folder / "input"
+    inputs.mkdir(exist_ok=True)
+    audio = Path(os.environ["EDIT_AUDIO"])
+    total, cues = fixed_clock(audio)
+    timing = read(Path(os.environ["DIALOGUE_CLOCK"]))
+    common = read(r / "common.json")
+    initial = read(r / "initial-pool.json")
+    role_ids, speakers = reference_roles(common["reference"])
+    context = {
+        "reference": common["reference"],
+        "handoff_gap": (common.get("windows") or {}).get("gap")
+        if isinstance(common.get("windows"), dict)
+        else None,
+        "cues": timing["lines"],
+        "cue_origin": timing.get("origin", "绑定原配音"),
+        "total_frames": total,
+        "fps": 30,
+    }
+    contract = {
+        "audio": audio_hash(audio),
+        "common": sha(r / "common.json"),
+        "notes": sha(r / "initial-notes.json"),
+        "catalog": sha(Path(os.environ["VIDEO_CATALOG"])),
+        "pool": {k: sha(Path(v["path"])) for k, v in initial.items()},
+        "clock": cues,
+        "clock_sha": sha(Path(os.environ["DIALOGUE_CLOCK"])),
+    }
+    stored = folder / "state.json"
+    if stored.exists():
+        state = read(stored)
+        previous = state["contract"]
+        if previous == {k: v for k, v in contract.items() if k != "clock_sha"}:
+            # Legacy snapshots recorded cue ranges and the encoded audio fingerprint.
+            state["contract"] = contract
+        if state["contract"] != contract:
+            raise ValueError("输入已变，请另开运行目录")
+    else:
+        state = {
+            "contract": contract,
+            "pool": initial,
+            "notes": read(r / "initial-notes.json"),
+            "events": [],
+            "reviews": [],
+            "version": -1,
+            "cuts": [],
+            "trial": None,
+            "history": [],
+            "status": "running",
+        }
+        save(stored, state)
+    if state["status"] != "running" and not (folder / "frozen.json").exists():
+        freeze_state(folder, state, cues)
+    if state["status"] == "rejected" and resume_rejected:
+        idx = len(state["events"])
+        action = f"{prefix}-{label}-step{idx}"
+        receipts = sorted((r / "ledger").glob(action + "-fix*/rejected.json"))
+        if not receipts:
+            raise ValueError("找不到该轮的被拒草稿")
+        saved = receipts[-1]
+        failure = read(saved)
+        reply = read(saved.parent / "response.json")["response"]["choices"][0][
+            "message"
+        ]
+        if failure.get("draft"):
+            try:
+                edit_from_endpoints(failure["draft"]["cuts"], total, state["pool"])
+            except ValueError as error:
+                failure.update(error=str(error), issues=getattr(error, "issues", []))
+        save(folder / f"rejected-state-{idx}.json", state)
+        save(folder / f"rejected-freeze-{idx}.json", read(folder / "frozen.json"))
+        state.update(
+            status="running",
+            pending_draft=failure,
+            history=call_receipts(reply, failure),
+        )
+        state.pop("gap", None)
+        state["events"].append(
+            {"tool": "rejected", "result": failure, "recovered": True}
+        )
+        save(stored, state)
+    if state["status"] != "running":
+        return state
+    shutil.copyfile(audio, inputs / "line.m4a")
+    pool = state["pool"]
+    for k, v in pool.items():
+        item = lib["windows"][k]
+        v.update(source_sha=item["source_sha"], origin_seconds=item["start"])
+
+    def request(tag, question, media=(), limit=1600, validate=None):
+        return ask(label + "-" + tag, question, media, limit, validate)
+
+    for step in range(len(state["events"]), 24):
+        version = state["version"]
+        oldcuts = state["cuts"]
+        version_key = {"version": {"type": "integer", "enum": [version]}}
+        source = {"type": "string", "enum": list(pool)}
+        row = {
+            "type": "object",
+            "properties": {"source": source, "start": I, "end": I},
+            "required": ["source", "start", "end"],
+            "additionalProperties": False,
+        }
+        cuts = {"type": "array", "items": row}
+        binding = {
+            "type": "object",
+            "properties": {
+                "role": {"type": "string", "enum": role_ids} if role_ids else S,
+                "actor": S,
+                "source": source,
+                "frame": I,
+                "evidence": S,
+            },
+            "required": ["role", "actor", "source", "frame", "evidence"],
+            "additionalProperties": False,
+        }
+        cast = {
+            "type": "array",
+            "items": binding,
+            "minItems": 1,
+            "description": "对话中每个参考角色一行，一人一个贯穿全片的外观及源帧证据；未找到可写未知并说明。配角按需列出。",
+        }
+        segments = {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "source": source,
+                    "start": I,
+                    "frames": {"type": "integer", "minimum": 1},
+                },
+                "required": ["source", "start"],
+                "additionalProperties": False,
+            },
+        }
+        edit = fn(
+            "submit_timeline",
+            "创建或重排完整时间线，end 是成片绝对结束帧且不含，start 是素材内起帧。",
+            {"cast": cast, "cuts": cuts, "reason": S},
+        )
+        anchor = {
+            "type": "object",
+            "properties": {"source": source, "start": I, "frames": I, "beat": S},
+            "required": ["source", "start", "frames", "beat"],
+            "additionalProperties": False,
+        }
+        trial = fn(
+            "recast_or_recut_trial",
+            "直接指定本次实际采用的演员分配和三个试剪源段，返回实看与前版差异。",
+            {
+                "cast": cast,
+                "anchors": {
+                    "type": "array",
+                    "items": anchor,
+                    "minItems": 3,
+                    "maxItems": 3,
+                },
+            },
+        )
+        look = fn(
+            "inspect_source",
+            "实看单个源片的指定连续区间。",
+            {"source": source, "start": I, "end": I, "question": S},
+        )
+        finish = fn(
+            "finish",
+            "已有作品可确认完成，证据不足或素材无解时可带具体缺口结束。",
+            {
+                "status": {"type": "string", "enum": ["complete", "incomplete"]},
+                "reason": S,
+            },
+        )
+        schemas = [edit, trial, look, finish]
+        if state["events"]:
+            schemas.append(
+                fn(
+                    "recall_action",
+                    "按历史轮号取回完整工具回执及源帧证据，不额外调用看片模型。",
+                    {"step": I},
+                )
+            )
+        if label != "A":
+            schemas.append(
+                fn(
+                    "reopen_library",
+                    "按当前画面的缺口从全库查场景，scenes可为空。",
+                    {"gap": S, "scenes": A},
+                )
+            )
+            schemas.append(
+                fn("add_windows", "看指定场次的窗口后将想用的窗口加入池。", {"ids": A})
+            )
+            schemas.append(
+                fn("browse_scene", "查看全库已知场次的所有源窗。", {"scene": S})
+            )
+        if version >= 0:
+            schemas.extend(
+                [
+                    fn(
+                        "look_current",
+                        "带声或静音看当前成片的连续区间，开始含结束不含。",
+                        {
+                            **version_key,
+                            "left": I,
+                            "right": I,
+                            "silent": {"type": "boolean"},
+                        },
+                    ),
+                    fn(
+                        "patch_timeline",
+                        "只替换指定成片区间，段内传源起帧和刀长。最后一刀可省frames自动用余长。",
+                        {
+                            **version_key,
+                            "left": I,
+                            "right": I,
+                            "segments": segments,
+                            "reason": S,
+                        },
+                    ),
+                ]
+            )
+        pending = remaining(cues, state["reviews"], version)
+        pool_view = {
+            k: {"frames": v["frames"], "seen": state["notes"].get(k)}
+            for k, v in pool.items()
+        }
+        basis = {
+            "任务": context,
+            "素材": pool_view,
+            "版": version,
+            "已剪": oldcuts,
+            "上次试剪": state["trial"],
+            "未完成带声辨认的句号": pending,
+            "近期行动": [
+                (i, e["tool"]) for i, e in list(enumerate(state["events"]))[-6:]
+            ],
+            "已看源区间": [
+                (v["source"], v["source_frames"]) for v in state.get("source_views", [])
+            ][-16:],
+            "当前版角色分配": state.get("cast"),
+            "逐句复看": [
+                {v["n"]: v["who"] for v in review["observed"]["lines"]}
+                for review in state["reviews"]
+                if review["version"] == version
+            ][-5:],
+            "本轮预算": gw.budgets[prefix + "-" + label + "-"].snapshot(),
+            "成本说明": "每次决策至少1次模型请求，看片通常再用1次；试剪最多3次新看片。已有素材可以直接首剪，保留带声复看与停止的额度。",
+            "重用源帧供判断": source_overlaps(oldcuts, pool),
+        }
+        msg = (
+            "你是唯一剪辑师，固定原对白。优先让观众明白谁问谁答、人物怎样延续，允许反应镜。按当前状态自行选择搜、试、剪、看或停，台词情绪可以由配音完成。"
+            + compact(basis)
+        )
+        packet = folder / f"input-step-{step}.json"
+        if packet.exists():
+            msg = read(packet)["prompt"]
+        else:
+            save(packet, {"version": version, "prompt": msg})
+        if version < 0:
+            pages = sample_pages(folder / "sheets", pool)
+        else:
+            pages = []
+
+        def validate(name, args):
+            if name == "recall_action" and not 0 <= args["step"] < len(state["events"]):
+                raise ValueError("无此轮回执")
+            if name == "submit_timeline":
+                validate_bindings(args["cast"], pool, role_ids, speakers)
+                edit_from_endpoints(args["cuts"], total, pool)
+            elif name == "recast_or_recut_trial":
+                validate_bindings(args["cast"], pool, role_ids)
+                trial_cuts(args, pool)
+            elif (
+                name == "finish"
+                and args["status"] == "complete"
+                and (version < 0 or pending)
+            ):
+                raise ValueError(
+                    f"当前版 {version} 待带声核对句号 {pending}；可补看或带缺口结束"
+                )
+            elif name in ("look_current", "patch_timeline"):
+                if not 0 <= args["left"] < args["right"] <= total:
+                    raise ValueError("成片范围越界")
+                if name == "patch_timeline":
+                    local_segments(args["segments"], args["left"], args["right"], pool)
+            elif (
+                name == "inspect_source"
+                and not 0
+                <= args["start"]
+                < args["end"]
+                <= pool[args["source"]]["frames"]
+            ):
+                raise ValueError("源范围越界")
+            elif name == "add_windows" and (
+                not 1 <= len(set(args["ids"])) == len(args["ids"]) <= 4
+                or any(k not in lib["windows"] for k in args["ids"])
+            ):
+                raise ValueError("需1到4个已知不同窗口")
+            elif name == "browse_scene" and args["scene"] not in lib["scenes"]:
+                raise ValueError("场号无效")
+            elif name == "reopen_library" and set(args["scenes"]) - set(lib["scenes"]):
+                raise ValueError("含无效场号")
+
+        tag = f"{prefix}-{label}-step{step}"
+        try:
+            name, args, message = native_action(
+                gw,
+                tag,
+                msg,
+                schemas,
+                validate,
+                pages,
+                history=state["history"],
+                pending=state.get("pending_draft"),
+                batch_inspections=True,
+            )
+        except BudgetExceeded as err:
+            state.update(status="budget", gap=str(err))
+            break
+        except UnresolvedDraft as err:
+            state["pending_draft"] = err.receipt
+            state["history"] = err.history
+            state["events"].append({"tool": "rejected", "result": err.receipt})
+            save(stored, state)
+            continue
+        receipt = {}
+        try:
+            if name == "recall_action":
+                receipt = state["events"][args["step"]]["result"]
+            elif name == "reopen_library":
+                hits = retrieve(
+                    lib["scenes"],
+                    args["gap"],
+                    [n for p in common.get("nominations", []) for n in p["picks"]],
+                    args["scenes"],
+                )
+                ids = list(
+                    dict.fromkeys(
+                        args["scenes"]
+                        + [v["id"] for v in hits["matches"]]
+                        + hits["previous"]
+                    )
+                )
+                receipt = {
+                    **hits,
+                    "scenes": {k: scene_fields(lib["scenes"][k]) for k in ids},
+                }
+            elif name == "browse_scene":
+                receipt = {
+                    k: [v["frames"], v["people"], v["action"], v["speech"]]
+                    for k, v in lib["windows"].items()
+                    if k.split(":")[0] == args["scene"]
+                }
+            elif name == "add_windows":
+                added = load_assets(args["ids"])
+                for k, v in added.items():
+                    v.update(
+                        source_sha=lib["windows"][k]["source_sha"],
+                        origin_seconds=lib["windows"][k]["start"],
+                    )
+                    state["notes"][k] = source_note(
+                        k, lambda key, *a, **kw: request(f"{step}-{key}", *a, **kw)
+                    )
+                    pool[k] = v
+                receipt = {
+                    "available": list(added),
+                    "notes": {k: state["notes"][k] for k in added},
+                }
+            elif name == "recast_or_recut_trial":
+
+                def see(i, q, p):
+                    return request(
+                        f"{step}-part{i}",
+                        q,
+                        [p],
+                        validate=lambda o: bool(o.get("visible")),
+                    )
+
+                state["trial"] = observe_trial(
+                    folder / f"trial{step}", args, pool, see, state["trial"]
+                )
+                receipt = state["trial"]
+            elif name in ("inspect_source", "inspect_sources"):
+                jobs = args.get(
+                    "inspections",
+                    [{"id": message["tool_calls"][0]["id"], "args": args}],
+                )
+                results = {}
+                for j, job in enumerate(jobs):
+                    q = job["args"]
+                    clip = folder / f"source{step}-{j}.mp4"
+                    cached = next(
+                        (
+                            v
+                            for v in state.get("source_views", [])
+                            if v["source"] == q["source"]
+                            and v["source_frames"] == [q["start"], q["end"]]
+                            and v.get("question") == q["question"]
+                        ),
+                        None,
+                    )
+                    if cached:
+                        results[job["id"]] = {**cached, "cached": True}
+                        continue
+                    try:
+                        source_file = Path(pool[q["source"]]["path"])
+                        first, last = q["start"], q["end"]
+                        frames = sorted({first, (first + last - 1) // 2, last - 1})
+                        sheet = clip.with_suffix(".jpg")
+                        board(
+                            [
+                                (frame, f"source frame {idx}")
+                                for frame, idx in zip(
+                                    indexed_frames(source_file, frames), frames
+                                )
+                            ],
+                            sheet,
+                            len(frames),
+                        )
+                        media = [sheet]
+                        if last - first >= 4:
+                            ff(
+                                "-i",
+                                source_file,
+                                "-vf",
+                                f"trim=start_frame={first}:end_frame={last},setpts=PTS-STARTPTS,fps=10,scale=640:360",
+                                "-an",
+                                "-threads",
+                                2,
+                                clip,
+                            )
+                            media.insert(0, clip)
+
+                        def visible(obj):
+                            if (
+                                not isinstance(obj, dict)
+                                or not isinstance(obj.get("visible"), str)
+                                or not obj["visible"].strip()
+                            ):
+                                raise ValueError(
+                                    '需要 {"visible":"一句简短可见事实或未知"}'
+                                )
+                            return True
+
+                        obs = request(
+                            f"{step}-observe{j}",
+                            q["question"]
+                            + ' 仅以实帧回答，格式 {"visible":"一句可见事实或未知"}。',
+                            media,
+                            validate=visible,
+                        )
+                        observed = {
+                            "source": q["source"],
+                            "source_frames": [q["start"], q["end"]],
+                            "silent": True,
+                            "media_shas": [sha(p) for p in media],
+                            "exact_source_frames": frames,
+                            "seen": obs,
+                        }
+                        observed["question"] = q["question"]
+                        state.setdefault("source_views", []).append(observed)
+                    except (BudgetExceeded, ValueError) as err:
+                        observed = {"executed": False, "error": str(err)}
+                    results[job["id"]] = observed
+                receipt = {"individual_results": results}
+            elif name in ("submit_timeline", "patch_timeline"):
+                if name == "submit_timeline":
+                    rows = edit_from_endpoints(args["cuts"], total, pool)
+                else:
+                    a, b = args["left"], args["right"]
+                    part = local_segments(args["segments"], a, b, pool)
+                    rows = subrows(oldcuts, 0, a) + part + subrows(oldcuts, b, total)
+                new = expand(rows)
+                prior = expand(oldcuts)
+                changed = [
+                    i for i, p in enumerate(new) if i >= len(prior) or p != prior[i]
+                ]
+                spans = []
+                for i in changed:
+                    if spans and spans[-1][1] == i:
+                        spans[-1][1] += 1
+                    else:
+                        spans.append([i, i + 1])
+                receipt = {
+                    "changed_ranges": spans,
+                    "changed_frames": len(changed),
+                    "version": version,
+                    "applied_cast": args.get("cast", state.get("cast")),
+                }
+                if changed:
+                    save(inputs / "sources.json", pool)
+                    movie = folder / f"v{version + 1}.mp4"
+                    render(folder, rows, movie, total=total)
+                    state.update(version=version + 1, cuts=rows)
+                    save(
+                        folder / f"v{version + 1}.json",
+                        {"cuts": rows, "sha256": sha(movie)},
+                    )
+                    receipt.update(version=version + 1, sha256=sha(movie))
+                    state["reviews"].extend(
+                        preserved_reviews(
+                            state["reviews"],
+                            version,
+                            receipt["sha256"],
+                            spans,
+                            cues,
+                            total,
+                        )
+                    )
+                state["cast"] = receipt["applied_cast"]
+            elif name == "look_current":
+                cached = next(
+                    (
+                        v
+                        for v in state["reviews"]
+                        if v["version"] == version
+                        and v["out"] == [args["left"], args["right"]]
+                        and v["silent"] == args["silent"]
+                    ),
+                    None,
+                )
+                if cached:
+                    receipt = {**cached, "cached": True}
+                else:
+                    receipt = read_window(
+                        folder,
+                        version,
+                        pool,
+                        cues,
+                        args["left"],
+                        args["right"],
+                        args["silent"],
+                        request,
+                        f"{step}-review",
+                    )
+                    state["reviews"].append(receipt)
+            elif name == "finish":
+                state.update(status=args["status"], reason=args["reason"])
+                receipt = {
+                    "status": state["status"],
+                    "version": version,
+                    "pending": pending,
+                }
+        except BudgetExceeded as err:
+            state.update(status="budget", gap=str(err))
+            receipt = {"executed": False, "error": str(err)}
+        except (ValueError, KeyError) as err:
+            receipt = {"executed": False, "error": str(err)}
+        state["events"].append(
+            {
+                "tool": name,
+                "provider_tool": message["tool_calls"][0]["function"]["name"],
+                "args": args,
+                "call_id": message["tool_calls"][0]["id"],
+                "result": receipt,
+            }
+        )
+        if name in ("submit_timeline", "patch_timeline") and "error" not in receipt:
+            state.pop("pending_draft", None)
+        state["history"] = call_receipts(message, receipt)
+        if "individual_results" in receipt:
+            for item in state["history"][1:]:
+                item["content"] = compact(
+                    receipt["individual_results"][item["tool_call_id"]]
+                )
+        save(stored, state)
+        if state["status"] != "running":
+            break
+    if state["status"] == "running":
+        state["status"] = "step_budget"
+    save(stored, state)
+    freeze_state(folder, state, cues)
+    return state
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("group", choices=["A", "B"])
+    cli.add_argument("--resume-rejected", action="store_true")
+    a = cli.parse_args()
+    work(a.group, a.resume_rejected)

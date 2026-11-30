@@ -203,6 +203,10 @@ class TestCastQueue(unittest.TestCase):
                 tools.call('finish', {'reason': 'done'})
             with s.db:
                 s.put('viewed_preview_sha256', 'new')
+            with self.assertRaisesRegex(ValueError, '当前版本'):
+                tools.call('finish', {'reason':'旧摘要不能证明已看整片'})
+            with s.db:
+                s.put('preview_review', {'version':'new','unreviewed_seconds':[]})
             final = tools.call('finish', {'reason': 'done'})
             with s.db:
                 s.put('viewed_preview_sha256', None)

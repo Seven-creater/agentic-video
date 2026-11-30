@@ -138,6 +138,7 @@ s.call('notes',{},change)
         with (
             patch.object(media, 'proxy', side_effect=make_proxy),
             patch.object(media, 'run', side_effect=submitted) as vendor,
+            patch.object(media, 'proxy_streams', return_value=[{'codec_type':'video','nb_frames':'16'}]),
         ):
             with self.assertRaisesRegex(RuntimeError, 'interrupted'):
                 media.view(*args)

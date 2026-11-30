@@ -1,0 +1,216 @@
+"""Shared JSON and native call loop. Keep raw drafts out of published state."""
+
+from copy import deepcopy
+from contextlib import contextmanager
+import fcntl
+import json
+from omni_story.agent.tool_contract import call_receipts, parse_call, parse_record
+from media_tools import save
+
+
+@contextmanager
+def run_lock(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "run.lock").open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def checked_json(gateway, key, prompt, check, media=(), limit=1800, attempts=3):
+    feedback = ""
+    for attempt in range(attempts):
+        tag = key if not attempt else f"{key}-fix{attempt}"
+        answer = gateway.call(tag, "glm", prompt + feedback, media, limit=limit)
+        choice = answer["choices"][0]
+        try:
+            value = parse_record(choice)
+            if check and check(value) is False:
+                raise ValueError("参数没有通过该任务的范围或字段检查")
+            return value
+        except (ValueError, KeyError, TypeError) as error:
+            raw = choice["message"].get("content") or ""
+            feedback = "\n未执行。上次草稿 " + raw + "\n错误 " + str(error)
+            save(
+                gateway.root / "ledger" / tag / "rejected.json",
+                {
+                    "draft": raw,
+                    "error": str(error),
+                    "finish_reason": choice.get("finish_reason"),
+                },
+            )
+    raise ValueError(key + feedback[-650:])
+
+
+def fn(name, description, properties):
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": list(properties),
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def revise_cuts(draft, args, revision):
+    if args["revision"] != revision:
+        raise ValueError(f"stale_draft: 当前版本 {revision}")
+    proposal = deepcopy(draft)
+    edits = {}
+    for change in args["changes"]:
+        row = change["row"]
+        if row in edits or not 1 <= row <= len(proposal["cuts"]):
+            raise ValueError(f"草稿 {revision} 中无此刀或重复修改 {row}")
+        edits[row] = change["replace_with"]
+    proposal["cuts"] = [
+        new for i, old in enumerate(proposal["cuts"], 1) for new in edits.get(i, [old])
+    ]
+    return proposal
+
+
+class UnresolvedDraft(ValueError):
+    def __init__(self, receipt, history):
+        self.receipt, self.history = receipt, history
+        super().__init__(str(receipt["error"]))
+
+
+def native_action(
+    gateway,
+    key,
+    prompt,
+    schemas,
+    verify=None,
+    media=(),
+    limit=2600,
+    history=(),
+    attempts=3,
+    pending=None,
+    batch_inspections=False,
+):
+    history = list(history)
+    draft = (pending or {}).get("draft")
+    revision = (pending or {}).get("draft_revision", 0)
+    for attempt in range(attempts):
+        offered = list(schemas)
+        edit = next(
+            (s for s in schemas if s["function"]["name"] == "submit_timeline"), None
+        )
+        if draft is not None and edit:
+            cuts = edit["function"]["parameters"]["properties"]["cuts"]
+            changes = {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {"row": {"type": "integer"}, "replace_with": cuts},
+                    "required": ["row", "replace_with"],
+                    "additionalProperties": False,
+                },
+            }
+            source_field = (
+                cuts.get("items", {})
+                .get("properties", {})
+                .get("source", {"type": "string"})
+            )
+            pick = {
+                "type": "object",
+                "properties": {
+                    "row": {"type": "integer", "minimum": 1},
+                    "source": source_field,
+                    "start": {"type": "integer", "minimum": 0},
+                },
+                "required": ["row", "source", "start"],
+                "additionalProperties": False,
+            }
+            offered.append(
+                fn(
+                    "set_source_start",
+                    "保留所有成片剪点和其他刀，只为指定刀改源窗及源起帧。仅适合所选窗足以容纳原刀长。",
+                    {
+                        "revision": {"type": "integer"},
+                        "changes": {"type": "array", "minItems": 1, "items": pick},
+                    },
+                )
+            )
+            offered.append(
+                fn(
+                    "amend_draft",
+                    "仅修改上一份草稿指定刀，编号从1起、绑定revision。replace_with中end是整部片的绝对帧，不是刀长或素材结束帧。一刀可拆并。",
+                    {"revision": {"type": "integer"}, "changes": changes},
+                )
+            )
+        tag = key if attempt == 0 else f"{key}-fix{attempt}"
+        answer = gateway.call(
+            tag, "glm", prompt, media, tools=offered, limit=limit, history=history
+        )
+        choice = answer["choices"][0]
+        msg = choice["message"]
+        args = None
+        name = None
+        try:
+            calls = msg.get("tool_calls") or []
+            if (
+                batch_inspections
+                and len(calls) > 1
+                and all(c["function"]["name"] == "inspect_source" for c in calls)
+            ):
+                inspections = []
+                for call in calls:
+                    single = {**choice, "message": {**msg, "tool_calls": [call]}}
+                    name, args = parse_call(single, offered)
+                    if verify:
+                        verify(name, args)
+                    inspections.append({"id": call["id"], "args": args})
+                return "inspect_sources", {"inspections": inspections}, msg
+            name, args = parse_call(choice, offered)
+            if name == "set_source_start":
+                if args["revision"] != revision:
+                    raise ValueError(f"stale_draft 当前版本 {revision}")
+                changes = []
+                for c in args["changes"]:
+                    if not 1 <= c["row"] <= len(draft["cuts"]):
+                        raise ValueError("草稿刀号越界")
+                    row = draft["cuts"][c["row"] - 1]
+                    changes.append(
+                        {
+                            "row": c["row"],
+                            "replace_with": [
+                                {**row, "source": c["source"], "start": c["start"]}
+                            ],
+                        }
+                    )
+                args = {"revision": revision, "changes": changes}
+                name = "amend_draft"
+            if name == "amend_draft":
+                args = revise_cuts(draft, args, revision)
+                name = "submit_timeline"
+            if name == "submit_timeline":
+                draft = deepcopy(args)
+                revision += 1
+            if verify:
+                verify(name, args)
+            return name, args, msg
+        except (ValueError, KeyError, TypeError, AssertionError) as error:
+            receipt = {
+                "executed": False,
+                "error": str(error),
+                "issues": getattr(error, "issues", []),
+                "draft_revision": revision,
+                "draft": draft,
+                "finish_reason": choice.get("finish_reason"),
+            }
+            save(gateway.root / "ledger" / tag / "rejected.json", receipt)
+            if msg.get("tool_calls"):
+                history += call_receipts(msg, receipt)
+            else:
+                history += [{"role": "user", "content": compact(receipt)}]
+    raise UnresolvedDraft(receipt, history[-(len(msg.get("tool_calls") or []) + 1) :])

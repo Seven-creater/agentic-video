@@ -114,6 +114,10 @@ def masked_graph(w, h, masks, span):
     )
 
 
+def proxy_streams(clip):
+    return json.loads(run(['ffprobe','-v','error','-show_entries','stream=codec_type,nb_frames','-of','json',clip]))['streams']
+
+
 def view(root, config, source, start, end, question, masks=(), *, fps=8, silent=False):
     spec = {
         'source': str(source),
@@ -166,7 +170,12 @@ def view(root, config, source, start, end, question, masks=(), *, fps=8, silent=
     if reply.get('isError') or not answer:
         write_json(folder / 'error.json', {'message': answer[:700]})
         raise RuntimeError('视觉服务返回错误 ' + answer[:450])
-    value = {'observation': answer, 'observation_id': folder.name}
+    clip = folder / 'clip.mp4'
+    streams = proxy_streams(clip)
+    value = {'observation': answer, 'observation_id': folder.name, 'media': {
+        'sha256': sha256_file(clip), 'source_seconds': [start,end], 'proxy_fps':fps,
+        'proxy_frames': next((int(s['nb_frames']) for s in streams if s['codec_type']=='video' and s.get('nb_frames','').isdigit()),None),
+        'has_audio': any(s['codec_type']=='audio' for s in streams), 'provider_sampled_frames':'unknown'}}
     write_json(result, value)
     return value
 

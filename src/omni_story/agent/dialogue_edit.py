@@ -154,7 +154,7 @@ def recut(session, tools, model, clock, previous):
     if not session.get('final'):
         prepared = prepare_coverage(session, tools, model, clock, cast, old)
         finish_recut(session, tools, model, clock, *prepared)
-    return tools.call('finish', {'reason': '已对固定录音成片逐段静音复看。'})
+    return tools.call('finish', {'status':'silent_reviewed','reason': '已对固定录音成片逐段静音复看。'})
 
 
 def free_windows(start, end, busy):
@@ -803,7 +803,11 @@ def finish_recut(session, tools, model, clock, data, sources):
         raise ValueError('复看片已变化')
     with session.db:
         session.put('preview', chosen['preview'])
-        session.put('viewed_preview_sha256', chosen['review']['source_sha256'])
+        duration=sum(slot['frames'] for slot in clock['lines'])/30
+        session.put('preview_review',{'version':chosen['review']['source_sha256'],
+            'unreviewed_seconds':[[0,duration]],'unreviewed_silent_seconds':[],
+            'silent_observations':chosen['review']['observations'],'unclear':chosen['review']['unclear']})
+        session.put('viewed_preview_sha256', None)
     write_json(
         session.root / 'turn-result.json',
         {
