@@ -1,0 +1,277 @@
+"""One GLM can reopen the entire library while verifying the proposed ensemble."""
+
+import sys
+from pathlib import Path
+from action_io import fn, native_action, compact
+from cast_continuity import (
+    main_groups,
+    shared_roles,
+    catalog_pairs,
+    window_search,
+    parallel_search,
+    validate_cast_proof,
+)
+from dialogue_loop import board, indexed_frames
+from media_tools import read, save
+from omni_story.agent.tool_contract import call_receipts
+from handoff import check_list
+
+S = {"type": "string", "minLength": 1}
+I = {"type": "integer", "minimum": 0}
+A = {"type": "array", "items": S}
+
+
+def objects(fields):
+    return {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": fields,
+            "required": list(fields),
+            "additionalProperties": False,
+        },
+    }
+
+
+def choose(gateway, root, film, group, reference, catalog):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "relation_edit"))
+    from assets import load_assets
+
+    folder = root / film / group
+    saved = folder / "native-windows.json"
+    if saved.exists() and read(saved).get("confirmed"):
+        return read(saved)
+    windows = catalog["windows"]
+    groups = main_groups(reference)
+    allowed = {s["id"]: s["people"] for s in reference["scenes"]}
+    prior = read(folder / "windows.json")
+    sampled = {}
+    sheets = {}
+
+    def look(ids):
+        sources = load_assets(ids)
+        for k, src in sources.items():
+            count = src["frames"]
+            indices = sorted(set(round(i * (count - 1) / 8) for i in range(9)))
+            sheet = folder / (k.replace(":", "_") + "-frames.jpg")
+            board(
+                [
+                    (pic, f"{k} frame {n}")
+                    for n, pic in zip(
+                        indices, indexed_frames(Path(src["path"]), indices)
+                    )
+                ],
+                sheet,
+                3,
+            )
+            sampled[k] = indices
+            sheets[k] = sheet
+        return {k: sampled[k] for k in ids}
+
+    active = [v["id"] for v in prior["picks"]]
+    look(active)
+    search = fn(
+        "search_windows",
+        "可按人物目录标签和交谈等线索搜全库具体源窗。actors可为空，offset可翻页。",
+        {"actors": A, "query": {"type": "string"}, "offset": I},
+    )
+    inspect = fn(
+        "inspect_windows",
+        "把若干源窗并排看实帧。可换掉任何先前提名。",
+        {
+            "ids": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4,
+                "uniqueItems": True,
+                "items": S,
+            }
+        },
+    )
+    submit = fn(
+        "confirm_cast",
+        "确认自己已经看过的组合，逐主场用实帧记录每个角色由谁演；线索不足可 partial 交接。",
+        {
+            "picks": objects({"id": S, "use": S, "evidence": S}),
+            "proof": objects(
+                {
+                    "scene": S,
+                    "role": S,
+                    "look": S,
+                    "window": S,
+                    "frame": I,
+                    "visible": S,
+                }
+            ),
+            "status": {"type": "string", "enum": ["supported", "partial"]},
+            "gap": S,
+        },
+    )
+    history = []
+    path = folder / "ensemble-events.json"
+    events = read(path) if path.exists() else []
+    results = {}
+    for e in events:
+        if e["tool"] == "inspect_windows":
+            active = e["args"]["ids"]
+            look(active)
+        for result in (
+            e["receipt"].get("individual_results", {"one": e["receipt"]}).values()
+        ):
+            results.update(result.get("windows", {}))
+            if result.get("shown_frames"):
+                active = list(result["shown_frames"])
+                look(active)
+    if events:
+        rejected = sorted(
+            (root / "ledger").glob(
+                f"ensemble-{film}-{group}-*{len(events)}*/rejected.json"
+            ),
+            key=lambda p: p.stat().st_mtime,
+        )
+        if rejected:
+            p = rejected[-1]
+            original = read(p.parent / "response.json")["response"]["choices"][0][
+                "message"
+            ]
+            history = call_receipts(
+                original,
+                {
+                    "previous_rejection": read(p)["error"],
+                    "published": False,
+                    "current_contract": "插镜可以额外举证，以当前菜单和真实帧号为准。",
+                },
+            )
+
+    def preview_hits(receipt):
+        # Search returns pictures as well as IDs, so a subsequent call need not ask for the same search again.
+        found = receipt.get("individual_results", {"one": receipt})
+        sample = list(
+            dict.fromkeys(
+                k for result in found.values() for k in list(result["windows"])[:2]
+            )
+        )
+        if sample:
+            sample = sample[:4]
+            viewed = look(sample)
+            for result in found.values():
+                result["shown_frames"] = {
+                    k: v for k, v in viewed.items() if k in result["windows"]
+                }
+        return sample
+
+    for i in range(len(events), 14):
+        prompt = (
+            "你是唯一的剪辑师。从全库选择能重新配原对白的演员组合。当前提名只是起点。比较实帧，两场共用人物须有同一可见外观，换搭档也要有肉眼可见的区别。"
+            "截图下方的编号是源帧。look是你给演员起的稳定外观名；同一人沿用同一名，visible说清该帧究竟看见什么。"
+            "目录标签可能错，实帧优先。过场、单人特写、反应镜可以组合。若眼前素材拼不出关系，可按已选人物搜其他搭档；"
+            "优先两场关系能用的实帧。地点、手机、眼镜等原片物件都可替换，原场地不必再搜。搜索会显示命中窗的实帧，若够用可以马上交接。无解可带缺口。"
+            + compact(
+                {
+                    "main_scenes": reference["scenes"],
+                    "shared": shared_roles(groups),
+                    "catalog_size": len(windows),
+                    "common_pairs": catalog_pairs(windows),
+                    "unverified_draft": prior if i == 0 else None,
+                    "currently_shown": {
+                        k: {
+                            "frames": sampled[k],
+                            "catalog_people": windows[k]["people"],
+                        }
+                        for k in active
+                    },
+                    "all_viewed_windows": sampled,
+                    "recent_hits": list(results.items())[-24:],
+                    "seen_window_lengths": {k: windows[k]["frames"] for k in sampled},
+                    "recent_actions": [e["tool"] for e in events[-4:]],
+                    "remaining_decisions": 14 - i,
+                }
+            )
+        )
+
+        fields = submit["function"]["parameters"]["properties"]
+        fields["picks"]["items"]["properties"]["id"] = {
+            "type": "string",
+            "enum": list(sampled),
+            "description": "已看过的素材窗口编号",
+        }
+        evidence_fields = fields["proof"]["items"]["properties"]
+        evidence_fields["window"] = {"type": "string", "enum": list(sampled)}
+        evidence_fields["scene"] = {"type": "string", "enum": list(allowed)}
+        evidence_fields["role"] = {
+            "type": "string",
+            "enum": sorted({r for roles in allowed.values() for r in roles}),
+        }
+
+        def validate(name, args):
+            if name == "inspect_windows" and set(args["ids"]) - windows.keys():
+                raise ValueError("请用实际窗口编号")
+            if name == "confirm_cast":
+                check_list(args, sampled, 4, ["use", "evidence"], require_gap=True)
+                selected = {v["id"] for v in args["picks"]}
+                validate_cast_proof(
+                    args["proof"],
+                    groups,
+                    sampled,
+                    selected,
+                    args["status"] == "partial",
+                    allowed,
+                )
+
+        name, args, msg = native_action(
+            gateway,
+            f"ensemble-{film}-{group}-visual-{i}",
+            prompt,
+            [search, inspect, submit],
+            validate,
+            [sheets[k] for k in active],
+            history=history,
+            batch_searches=True,
+        )
+        if name == "parallel_search":
+            receipt = parallel_search(windows, args["queries"])
+        elif name == "search_windows":
+            receipt = window_search(
+                windows, args["actors"], args["query"], args["offset"]
+            )
+        elif name == "inspect_windows":
+            active = args["ids"]
+            receipt = {"sampled_source_frames": look(active)}
+        else:
+            result = {
+                **args,
+                "confirmed": True,
+                "viewed_windows": {
+                    k: {
+                        "sampled": v,
+                        "people": windows[k]["people"],
+                        "frames": windows[k]["frames"],
+                    }
+                    for k, v in sampled.items()
+                },
+                "cast_evidence": validate_cast_proof(
+                    args["proof"],
+                    groups,
+                    sampled,
+                    {v["id"] for v in args["picks"]},
+                    args["status"] == "partial",
+                    allowed,
+                ),
+            }
+            save(saved, result)
+            receipt = result
+        if name in ("parallel_search", "search_windows"):
+            preview = preview_hits(receipt)
+            if preview:
+                active = preview
+        events.append({"tool": name, "args": args, "receipt": receipt})
+        save(folder / "ensemble-events.json", events)
+        if name == "confirm_cast":
+            return result
+        history = call_receipts(msg, receipt)
+        for h in history[1:]:
+            if "individual_results" in receipt:
+                h["content"] = compact(receipt["individual_results"][h["tool_call_id"]])
+        for outcome in receipt.get("individual_results", {"one": receipt}).values():
+            results.update(outcome.get("windows", {}))
+    raise ValueError("组合核对达到预算，GLM未确认任何交接")

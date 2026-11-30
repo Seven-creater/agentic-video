@@ -1,0 +1,209 @@
+"""Ground cross-scene casting in stable appearances and independently addressable frames."""
+
+from collections import Counter
+from itertools import combinations
+import re
+
+
+def main_groups(reference):
+    if not isinstance(reference, dict):
+        return {}
+    groups = {}
+    for scene in reference.get("scenes", []):
+        if scene.get("kind") != "main":
+            continue
+        people = list(dict.fromkeys(p for p in scene["people"] if p != "?"))
+        dialogue = {
+            turn.get(key)
+            for turn in reference.get("turns", [])
+            if turn.get("scene") == scene["id"]
+            for key in ("speaker", "listener")
+        }
+        speaking_pair = [p for p in people if p in dialogue]
+        groups[scene["id"]] = speaking_pair if len(speaking_pair) >= 2 else people
+    return groups
+
+
+def shared_roles(groups):
+    roles = Counter(role for group in groups.values() for role in group)
+    return [r for r, n in roles.items() if n > 1]
+
+
+def catalog_pairs(windows):
+    counts = Counter()
+    for item in windows.values():
+        ids = sorted(set(p for p in item["people"] if re.fullmatch(r"C\d+", p)))
+        counts.update(combinations(ids, 2))
+    return [[a, b, n] for (a, b), n in counts.most_common(36)]
+
+
+def window_search(windows, actors, query, offset=0, limit=12):
+    terms = set(re.findall(r"(?=([\u3400-\u9fff]{2}))", query.lower()))
+    rows = []
+    wanted = set(actors)
+    for k, item in windows.items():
+        people = set(item["people"])
+        if not wanted <= people:
+            continue
+        text = " ".join([*people, item["action"], item["speech"]])
+        hits = sum(t in text for t in terms)
+        if not wanted and terms and not hits:
+            continue
+        # Two specified actors express a pair query. Keep crowd shots reachable lower down.
+        pair_only = len(wanted) == 2 and people == wanted
+        reciprocal = len(wanted) == 2 and bool(
+            re.search(
+                r"面对面|面对对方|面向对方|对视|望向|朝向|回应|交谈|互相|相视|轮流",
+                item["action"],
+            )
+        )
+        rows.append((pair_only, reciprocal, hits, k))
+    rows.sort(key=lambda x: (-int(x[0]), -int(x[1]), -x[2], x[3]))
+    return {
+        "total": len(rows),
+        "offset": offset,
+        "windows": {
+            k: {
+                "people": windows[k]["people"],
+                "action": windows[k]["action"][:130],
+                "speech": windows[k]["speech"][:90],
+                "frames": windows[k]["frames"],
+            }
+            for *_, k in rows[offset : offset + limit]
+        },
+    }
+
+
+def search_memory(events, windows, pool, cuts):
+    seen_queries = {}
+    used = {c["source"] for c in cuts}
+    for event in events:
+        if event["tool"] == "parallel_search":
+            queries = [q["args"] for q in event["args"]["queries"]]
+        elif event["tool"] == "search_windows":
+            queries = [event["args"]]
+        else:
+            continue
+        for q in queries:
+            key = (tuple(q["actors"]), q["query"], q["offset"])
+            hits = window_search(windows, **q)
+            candidates = hits["windows"]
+            seen_queries[key] = {
+                "query": q,
+                "total": hits["total"],
+                "for_comparison": dict(list(candidates.items())[:4]),
+                "now_in_pool": [k for k in candidates if k in pool],
+                "actually_cut": [k for k in candidates if k in used],
+            }
+    return list(seen_queries.values())[-4:]
+
+
+def parallel_search(windows, queries):
+    return {
+        "individual_results": {
+            q["id"]: window_search(windows, **q["args"]) for q in queries
+        }
+    }
+
+
+def validate_cast_proof(rows, groups, sampled, selected, partial, allowed=None):
+    seen, appearances = {}, {}
+    missing = {(scene, role) for scene, roles in groups.items() for role in roles}
+    for row in rows:
+        scene, role, look, window, frame = (
+            row[k] for k in ("scene", "role", "look", "window", "frame")
+        )
+        if (
+            role not in (allowed or groups).get(scene, [])
+            or window not in selected
+            or frame not in sampled.get(window, [])
+        ):
+            raise ValueError(f"角色、窗口或实看帧没有依据: {row}")
+        if (
+            not look.strip()
+            or not row["visible"].strip()
+            or look.strip() in {"?", "未知"}
+        ):
+            raise ValueError("未知请记入缺口；实证需写可辨认外观与动作")
+        if role in appearances and appearances[role] != look.strip():
+            raise ValueError(
+                f"{role} 跨场换了外观 {appearances[role]} / {look}。换窗、用相同视觉身份或保留缺口"
+            )
+        key = (scene, look.strip())
+        if key in seen and seen[key] != role:
+            raise ValueError(f"{scene} 中两个不同互动角色使用同一外观")
+        seen[key], appearances[role] = role, look.strip()
+        missing.discard((scene, role))
+    if missing and not partial:
+        raise ValueError(f"以下主场人物缺少来源 {sorted(missing)}")
+    return {"looks": appearances, "missing": [list(v) for v in sorted(missing)]}
+
+
+def pool_duration(reference, proof, pool, fps=30):
+    """Distinct source frames give an upper bound before checking the useful part of each window."""
+    groups = main_groups(reference)
+    result = []
+    for scene in reference["scenes"]:
+        sid = scene["id"]
+        if sid not in groups:
+            continue
+        keys = {v["window"] for v in proof if v["scene"] == sid and v["window"] in pool}
+        by_source = {}
+        for k in keys:
+            row = pool[k]
+            start = round(row.get("origin_seconds", 0) * fps)
+            by_source.setdefault(row.get("source_sha", k), []).append(
+                (start, start + row["frames"])
+            )
+        available = 0
+        for ranges in by_source.values():
+            end = -1
+            for a, b in sorted(ranges):
+                available += max(0, b - max(a, end))
+                end = max(end, b)
+        wanted = round(scene["b"] * fps) - round(scene["a"] * fps)
+        result.append(
+            {
+                "scene": sid,
+                "scene_frames": wanted,
+                "witnessed_windows": sorted(keys),
+                "maximum_distinct_frames_in_witnessed_windows": available,
+                "shortfall_without_reuse_or_other_windows": max(0, wanted - available),
+            }
+        )
+    return result
+
+
+def timeline_coverage(reference, proof, cuts, fps=30):
+    """Source evidence is an anchor, not a claim about every frame in the window."""
+    groups = main_groups(reference)
+    scenes = [s for s in reference["scenes"] if s["id"] in groups]
+    result = []
+    for s in scenes:
+        a, b = round(s["a"] * fps), round(s["b"] * fps)
+        needed = set(groups[s["id"]])
+        pos = 0
+        sources = set()
+        anchored = set()
+        for cut in cuts:
+            left, right = max(a, pos), min(b, pos + cut["frames"])
+            if left < right:
+                sources.add(cut["source"])
+                lo, hi = cut["start"] + left - pos, cut["start"] + right - pos
+                anchored.update(
+                    v["role"]
+                    for v in proof
+                    if v["window"] == cut["source"]
+                    and v["scene"] == s["id"]
+                    and lo <= v["frame"] < hi
+                )
+            pos += cut["frames"]
+        result.append(
+            {
+                "scene": s["id"],
+                "out": [a, b],
+                "sources": sorted(sources),
+                "roles_without_exact_anchor": sorted(needed - anchored),
+            }
+        )
+    return result

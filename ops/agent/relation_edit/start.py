@@ -18,7 +18,11 @@ def asr_file():
 
 
 for label in ("A", "B", "common"):
-    gw.set_budget(prefix + "-" + label + "-", 24, 125000)
+    gw.set_budget(
+        prefix + "-" + label + "-",
+        int(os.environ.get("EDIT_CALL_LIMIT", 24)),
+        int(os.environ.get("EDIT_TOKEN_LIMIT", 125000)),
+    )
 gw.set_budget(prefix + "-", 36, 300000)
 
 

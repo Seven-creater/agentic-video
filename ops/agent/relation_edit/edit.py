@@ -17,6 +17,15 @@ from selection_trial import (
     reference_roles,
 )
 from start import r, gw, lib, prefix, ask
+from cast_continuity import (
+    main_groups,
+    shared_roles,
+    timeline_coverage,
+    window_search,
+    parallel_search,
+    pool_duration,
+    search_memory,
+)
 from media_tools import read, save, sha, ff, render, audio_hash, expand, subrows
 from request_budget import BudgetExceeded
 from omni_story.agent.review_evidence import identified
@@ -258,12 +267,12 @@ def freeze_state(folder, state, cues):
     )
 
 
-def work(label, resume_rejected=False):
+def work(label, resume_rejected=False, recheck_cast=False, resume_budget=False):
     with run_lock(r / label):
-        return run_edit(label, resume_rejected)
+        return run_edit(label, resume_rejected, recheck_cast, resume_budget)
 
 
-def run_edit(label, resume_rejected=False):
+def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=False):
     folder = r / label
     folder.mkdir(parents=True, exist_ok=True)
     inputs = folder / "input"
@@ -274,8 +283,14 @@ def run_edit(label, resume_rejected=False):
     common = read(r / "common.json")
     initial = read(r / "initial-pool.json")
     role_ids, speakers = reference_roles(common["reference"])
+    groups = main_groups(common["reference"])
+    check_ensemble = bool(shared_roles(groups))
+    handoff = common["windows"] if isinstance(common.get("windows"), dict) else {}
+    proof = handoff.get("proof", [])
     context = {
         "reference": common["reference"],
+        "selected_cast_evidence": proof,
+        "source_windows_already_inspected": handoff.get("viewed_windows", {}),
         "handoff_gap": (common.get("windows") or {}).get("gap")
         if isinstance(common.get("windows"), dict)
         else None,
@@ -345,6 +360,51 @@ def run_edit(label, resume_rejected=False):
         state["events"].append(
             {"tool": "rejected", "result": failure, "recovered": True}
         )
+        save(stored, state)
+    if (
+        recheck_cast
+        and check_ensemble
+        and state["version"] >= 0
+        and not (state.get("ensemble") or {}).get("verified_against_declared_cast")
+    ):
+        from ensemble_review import review_cast
+
+        idx = len(state["events"])
+        save(folder / f"pre-cast-audit-{idx}.json", state)
+        if (folder / "frozen.json").is_file():
+            save(folder / f"pre-cast-freeze-{idx}.json", read(folder / "frozen.json"))
+
+        def audit_request(tag, prompt, media, limit, validate):
+            return ask(label + "-" + tag, prompt, media, limit, validate)
+
+        audit = review_cast(
+            folder,
+            state["version"],
+            common["reference"],
+            total,
+            audit_request,
+            cast=state["cast"],
+        )
+        if (folder / "frozen.json").is_file():
+            (folder / "frozen.json").replace(folder / f"pre-cast-freeze-{idx}.json")
+        state["ensemble"] = audit
+        state["events"].append({"tool": "recheck_declared_cast", "result": audit})
+        state.update(status="running", history=[])
+        state.pop("reason", None)
+        state.pop("gap", None)
+        save(stored, state)
+    if resume_budget and state["status"] in ("budget", "step_budget"):
+        budget = gw.budgets[prefix + "-" + label + "-"].snapshot()
+        if (
+            budget["remaining_requests"] <= 0
+            or budget["remaining_unreserved_tokens"] <= 0
+        ):
+            raise ValueError("续跑前需留有额外预算")
+        index = len(state["events"])
+        (folder / "frozen.json").replace(folder / f"budget-freeze-{index}.json")
+        state["events"].append({"tool": "resume_budget", "result": budget})
+        state.update(status="running", history=[])
+        state.pop("gap", None)
         save(stored, state)
     if state["status"] != "running":
         return state
@@ -439,6 +499,22 @@ def run_edit(label, resume_rejected=False):
             },
         )
         schemas = [edit, trial, look, finish]
+        if check_ensemble and version >= 0:
+            schemas.append(
+                fn(
+                    "review_ensemble",
+                    "静音核对当前版跨场互动，在源帧对照外同时看整段运动，给出共享外观与新搭档依据。",
+                    version_key,
+                )
+            )
+        if check_ensemble and label != "A":
+            schemas.append(
+                fn(
+                    "search_windows",
+                    "按需要沿用的演员标签或外观与互动词检索全库，直接得到可补入的源窗和交谈者。",
+                    {"actors": A, "query": {"type": "string"}, "offset": I},
+                )
+            )
         if state["events"]:
             schemas.append(
                 fn(
@@ -456,7 +532,11 @@ def run_edit(label, resume_rejected=False):
                 )
             )
             schemas.append(
-                fn("add_windows", "看指定场次的窗口后将想用的窗口加入池。", {"ids": A})
+                fn(
+                    "add_windows",
+                    "实看并加入1至4个不同源窗。",
+                    {"ids": {**A, "uniqueItems": True, "minItems": 1, "maxItems": 4}},
+                )
             )
             schemas.append(
                 fn("browse_scene", "查看全库已知场次的所有源窗。", {"scene": S})
@@ -489,7 +569,11 @@ def run_edit(label, resume_rejected=False):
             )
         pending = remaining(cues, state["reviews"], version)
         pool_view = {
-            k: {"frames": v["frames"], "seen": state["notes"].get(k)}
+            k: {
+                "frames": v["frames"],
+                "catalog_people": lib["windows"][k]["people"],
+                "seen": state["notes"].get(k),
+            }
             for k, v in pool.items()
         }
         basis = {
@@ -506,6 +590,23 @@ def run_edit(label, resume_rejected=False):
                 (v["source"], v["source_frames"]) for v in state.get("source_views", [])
             ][-16:],
             "当前版角色分配": state.get("cast"),
+            "跨场关系实帧复看": state.get("ensemble"),
+            "各组已检索素材拍到了谁及是否真正用到": search_memory(
+                state["events"], lib["windows"], pool, oldcuts
+            )
+            if check_ensemble
+            else [],
+            "每场已举证源窗的无重复时长上限": pool_duration(
+                common["reference"], proof, pool
+            )
+            if check_ensemble
+            else [],
+            "各场实际用了哪些选材依据": timeline_coverage(
+                common["reference"], proof, oldcuts
+            )
+            if check_ensemble and oldcuts
+            else [],
+            "素材足够性决策": "先判断缺的是同一演员和新搭档的可见互动，还是已有互动仅剪点不准。检查素材池实看记录；全库支持按演员找具体窗口。依据不足时可补看或说明缺口。",
             "逐句复看": [
                 {v["n"]: v["who"] for v in review["observed"]["lines"]}
                 for review in state["reviews"]
@@ -535,6 +636,15 @@ def run_edit(label, resume_rejected=False):
             if name == "submit_timeline":
                 validate_bindings(args["cast"], pool, role_ids, speakers)
                 edit_from_endpoints(args["cuts"], total, pool)
+            elif (
+                name == "finish"
+                and args["status"] == "complete"
+                and check_ensemble
+                and not (state.get("ensemble") or {}).get("feasible_from_visible_pairs")
+            ):
+                raise ValueError(
+                    "当前版跨场交谈人物尚未核实。可用已有素材重组、补搜、再核对或带缺口停止。"
+                )
             elif name == "recast_or_recut_trial":
                 validate_bindings(args["cast"], pool, role_ids)
                 trial_cuts(args, pool)
@@ -581,6 +691,8 @@ def run_edit(label, resume_rejected=False):
                 history=state["history"],
                 pending=state.get("pending_draft"),
                 batch_inspections=True,
+                batch_searches=True,
+                batch_reviews=True,
             )
         except BudgetExceeded as err:
             state.update(status="budget", gap=str(err))
@@ -595,6 +707,25 @@ def run_edit(label, resume_rejected=False):
         try:
             if name == "recall_action":
                 receipt = state["events"][args["step"]]["result"]
+            elif name == "review_ensemble":
+                from ensemble_review import review_cast
+
+                state["ensemble"] = review_cast(
+                    folder,
+                    version,
+                    common["reference"],
+                    total,
+                    request,
+                    motion=True,
+                    cast=state.get("cast"),
+                )
+                receipt = state["ensemble"]
+            elif name == "parallel_search":
+                receipt = parallel_search(lib["windows"], args["queries"])
+            elif name == "search_windows":
+                receipt = window_search(
+                    lib["windows"], args["actors"], args["query"], args["offset"]
+                )
             elif name == "reopen_library":
                 hits = retrieve(
                     lib["scenes"],
@@ -775,33 +906,73 @@ def run_edit(label, resume_rejected=False):
                             total,
                         )
                     )
+                recast = state.get("cast") != receipt["applied_cast"]
                 state["cast"] = receipt["applied_cast"]
-            elif name == "look_current":
-                cached = next(
-                    (
-                        v
-                        for v in state["reviews"]
-                        if v["version"] == version
-                        and v["out"] == [args["left"], args["right"]]
-                        and v["silent"] == args["silent"]
-                    ),
-                    None,
-                )
-                if cached:
-                    receipt = {**cached, "cached": True}
-                else:
-                    receipt = read_window(
-                        folder,
-                        version,
-                        pool,
-                        cues,
-                        args["left"],
-                        args["right"],
-                        args["silent"],
-                        request,
-                        f"{step}-review",
+                if check_ensemble and (changed or recast or not state.get("ensemble")):
+                    from ensemble_review import review_cast
+
+                    state["ensemble"] = None
+                    try:
+                        state["ensemble"] = review_cast(
+                            folder,
+                            state["version"],
+                            common["reference"],
+                            total,
+                            request,
+                            cast=state["cast"],
+                        )
+                        receipt["ensemble"] = state["ensemble"]
+                    except (ValueError, BudgetExceeded) as error:
+                        receipt["ensemble_unverified"] = str(error)
+                    receipt["selected_source_evidence"] = timeline_coverage(
+                        common["reference"], proof, rows
                     )
-                    state["reviews"].append(receipt)
+            elif name in ("look_current", "look_ranges"):
+                reads = (
+                    args["reads"]
+                    if name == "look_ranges"
+                    else [{"id": message["tool_calls"][0]["id"], "args": args}]
+                )
+                replies = {}
+                for j, job in enumerate(reads):
+                    q = job["args"]
+                    cached = next(
+                        (
+                            v
+                            for v in state["reviews"]
+                            if v["version"] == version
+                            and v["out"] == [q["left"], q["right"]]
+                            and v["silent"] == q["silent"]
+                        ),
+                        None,
+                    )
+                    if cached:
+                        replies[job["id"]] = {**cached, "cached": True}
+                        continue
+                    tag = f"{step}-review" if len(reads) == 1 else f"{step}-review-{j}"
+                    try:
+                        result = read_window(
+                            folder,
+                            version,
+                            pool,
+                            cues,
+                            q["left"],
+                            q["right"],
+                            q["silent"],
+                            request,
+                            tag,
+                        )
+                        state["reviews"].append(result)
+                        replies[job["id"]] = result
+                    except (ValueError, BudgetExceeded) as error:
+                        replies[job["id"]] = {"executed": False, "error": str(error)}
+                        if isinstance(error, BudgetExceeded):
+                            state.update(status="budget", gap=str(error))
+                receipt = (
+                    {"individual_results": replies}
+                    if name == "look_ranges"
+                    else replies[reads[0]["id"]]
+                )
             elif name == "finish":
                 state.update(status=args["status"], reason=args["reason"])
                 receipt = {
@@ -845,5 +1016,15 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("group", choices=["A", "B"])
     cli.add_argument("--resume-rejected", action="store_true")
+    cli.add_argument(
+        "--recheck-cast",
+        action="store_true",
+        help="升级旧的未核对选角的复看，保留原片和调用账本",
+    )
+    cli.add_argument(
+        "--resume-budget",
+        action="store_true",
+        help="在同一账本的新累计额度内继续未完成的时间线",
+    )
     a = cli.parse_args()
-    work(a.group, a.resume_rejected)
+    work(a.group, a.resume_rejected, a.recheck_cast, a.resume_budget)

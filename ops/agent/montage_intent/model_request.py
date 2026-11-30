@@ -14,6 +14,16 @@ import time
 from urllib.error import HTTPError
 
 
+def decision_messages(current, history):
+    if not history:
+        return [current]
+    return [
+        {"role": "user", "content": "以下是此前操作和执行回执，供下一次剪辑决策核对。"},
+        *history,
+        current,
+    ]
+
+
 def worker():
     from omni_story.agent.recorded_edit import Decisions
     from omni_story.library.question_first import http_post
@@ -65,14 +75,18 @@ def worker():
                 content.append({"type": "text", "text": req["prompt"]})
                 payload = {
                     "model": client.model,
-                    "messages": [
-                        {"role": "user", "content": content if files else req["prompt"]}
-                    ],
+                    "messages": decision_messages(
+                        {
+                            "role": "user",
+                            "content": content if files else req["prompt"],
+                        },
+                        req.get("history", []),
+                    ),
                     "temperature": 0.2,
                     "max_tokens": req["max_tokens"],
                     "thinking": {"type": "disabled"},
                 }
-                payload["messages"].extend(req.get("history", []))
+                wire_roles = [m["role"] for m in payload["messages"]]
                 if req["tools"]:
                     payload.update(tools=req["tools"], tool_choice="auto")
                 else:
@@ -113,7 +127,11 @@ def worker():
                 c.get("message", {}).pop("reasoning_content", None)
             write_json(
                 reply,
-                {"response": answer, "seconds": round(time.monotonic() - start, 3)},
+                {
+                    "response": answer,
+                    "seconds": round(time.monotonic() - start, 3),
+                    "message_roles": wire_roles if req["engine"] == "glm" else None,
+                },
             )
         print(reply.read_text())
 

@@ -95,6 +95,8 @@ def native_action(
     attempts=3,
     pending=None,
     batch_inspections=False,
+    batch_searches=False,
+    batch_reviews=False,
 ):
     history = list(history)
     draft = (pending or {}).get("draft")
@@ -158,10 +160,11 @@ def native_action(
         name = None
         try:
             calls = msg.get("tool_calls") or []
-            if (
-                batch_inspections
-                and len(calls) > 1
-                and all(c["function"]["name"] == "inspect_source" for c in calls)
+            kinds = {c["function"]["name"] for c in calls}
+            if len(calls) > 1 and (
+                (batch_inspections and kinds == {"inspect_source"})
+                or (batch_searches and kinds == {"search_windows"})
+                or (batch_reviews and kinds == {"look_current"})
             ):
                 inspections = []
                 for call in calls:
@@ -170,6 +173,10 @@ def native_action(
                     if verify:
                         verify(name, args)
                     inspections.append({"id": call["id"], "args": args})
+                if kinds == {"look_current"}:
+                    return "look_ranges", {"reads": inspections}, msg
+                if kinds == {"search_windows"}:
+                    return "parallel_search", {"queries": inspections}, msg
                 return "inspect_sources", {"inspections": inspections}, msg
             name, args = parse_call(choice, offered)
             if name == "set_source_start":

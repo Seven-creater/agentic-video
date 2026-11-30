@@ -11,6 +11,8 @@ export PYTHONPATH="$PWD/src:$PWD/ops/agent/montage_intent"
 # 在可读取素材库的主机导出目录，传回本地作为 VIDEO_CATALOG。
 python ops/agent/montage_intent/export_catalog.py "$LIBRARY_ROOT" > "$VIDEO_CATALOG"
 
+# 从原始参考视频生成参考记录。ASR 的指纹需与输入文件匹配。
+python ops/agent/selection_handoff/read_reference.py "$REFERENCE_RECORDS" "$FILM" "$REFERENCE_VIDEO" "$REFERENCE_ASR"
 # REFERENCE_RECORDS/<片号>/scoped-local.json 是 GLM 的带来源参考记录。
 # SELECTION_RUN_DIR 是本次选材目录。生产选材采用保留提名依据的 B 组。
 HANDOFF_GROUPS=B python ops/agent/selection_handoff/run.py "$FILM"
@@ -24,6 +26,10 @@ python ops/agent/relation_edit/edit.py B
 ```
 
 如果沿用参考原声并调过配乐，可用 `audio_clock.py REFERENCE ASR_JSON EDIT_AUDIO OUT_JSON` 校验参考指纹、时长和逐秒波形偏移，建立与新音轨绑定的时间表。独立重配的声音用实际配音生成的时间表。ASR 漏词及判错仍需实看片核对。`EDIT_ASSET_CACHES` 可填已标明源文件指纹、入点和帧数的缓存目录，以系统路径分隔符分开。
+
+## 跨场人物核对
+
+对于前后主场共享角色的参考，GLM 可以按演员组合查询全库，在源帧图上确认每场的外观和交谈依据。剪辑复看按当前版实际成片组帧，按选角表核对可见的互动双方，再把缺口与源窗容量传回动作循环。相邻反打也可以提供证据。补搜、重组、继续核对或带缺口交付均由 GLM 选择。历史成片可用 `edit.py B --recheck-cast` 升级原来只比较外观重合的回执，费用累计在同一账本中。`EDIT_CALL_LIMIT` 与 `EDIT_TOKEN_LIMIT` 可设置本片的累计发送上限。
 
 ## 检查、恢复与评测
 

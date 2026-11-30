@@ -14,6 +14,13 @@ def one(film, group):
 
 def select(film, group):
     folder = root / film / group
+    from cast_continuity import main_groups, shared_roles
+
+    if shared_roles(main_groups(brief(film))):
+        from visual_cast import choose
+
+        gateway.set_budget("ensemble-", 26, 200000)
+        return choose(gateway, root, film, group, brief(film), catalog)
     allowed = read(folder / "offered.json")
     row = {
         "type": "object",
