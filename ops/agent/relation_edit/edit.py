@@ -576,7 +576,22 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             }
             for k, v in pool.items()
         }
+        supplement_pages, supplement_frames = [], {}
+        if version >= 0 and check_ensemble:
+            from assets import recently_added_frames
+
+            supplement_pages, supplement_frames = recently_added_frames(
+                folder / "candidate-sheets", state["events"], pool
+            )
         basis = {
+            **(
+                {
+                    "补入源窗的实帧图": supplement_frames,
+                    "看片依据": "附图为库中实际源帧（非成片）。若目录或前次口述跟图不符，请用图复核同一演员和交谈对象。",
+                }
+                if supplement_pages
+                else {}
+            ),
             "任务": context,
             "素材": pool_view,
             "版": version,
@@ -628,7 +643,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
         if version < 0:
             pages = sample_pages(folder / "sheets", pool)
         else:
-            pages = []
+            pages = supplement_pages
 
         def validate(name, args):
             if name == "recall_action" and not 0 <= args["step"] < len(state["events"]):

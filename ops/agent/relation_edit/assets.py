@@ -91,6 +91,33 @@ def source_note(k, caller):
     return val
 
 
+def recently_added_frames(folder, events, pool):
+    # Recovered sessions can rebuild the contact sheet from the persisted pool.
+    latest = next(
+        (
+            event["result"].get("available")
+            for event in reversed(events)
+            if event["tool"] == "add_windows" and event["result"].get("available")
+        ),
+        [],
+    )
+    if not latest:
+        return [], {}
+    folder.mkdir(parents=True, exist_ok=True)
+    keys = {
+        k: sorted({round(i * (pool[k]["frames"] - 1) / 4) for i in range(5)})
+        for k in latest
+    }
+    dest = folder / ("-".join(tag(k) for k in latest) + ".jpg")
+    if not dest.is_file():
+        cells = []
+        for k, frames in keys.items():
+            images = indexed_frames(Path(pool[k]["path"]), frames)
+            cells.extend((image, f"{k} source {n}") for n, image in zip(frames, images))
+        board(cells, dest, 5)
+    return [dest], keys
+
+
 def sample_pages(folder, src):
     folder.mkdir(parents=True, exist_ok=True)
     cells = []

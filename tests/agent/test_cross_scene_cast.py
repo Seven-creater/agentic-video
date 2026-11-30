@@ -200,3 +200,42 @@ def test_two_actor_search_exposes_usable_pairs_and_preserves_broad_matches():
     ]
     state = search_memory(history, windows, {"other": {}}, [{"source": "other"}])
     assert state[0]["now_in_pool"] == [] and state[1]["actually_cut"] == ["other"]
+
+
+def test_retrieved_visual_evidence_uses_latest_successful_receipt(
+    tmp_path, monkeypatch
+):
+    import importlib.util
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(
+        sys.modules, "start", SimpleNamespace(r=tmp_path, lib={}, ask=None)
+    )
+    spec = importlib.util.spec_from_file_location(
+        "retrieved_assets", ops / "relation_edit/assets.py"
+    )
+    assets = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(assets)
+    seen = []
+
+    def decode(path, frames):
+        seen.append((path.name, frames))
+        return frames
+
+    def board(cells, dest, columns):
+        assert len(cells) == 8 and columns == 5
+        dest.write_bytes(b"sheet")
+
+    monkeypatch.setattr(assets, "indexed_frames", decode)
+    monkeypatch.setattr(assets, "board", board)
+    events = [
+        {"tool": "add_windows", "result": {"available": ["old"]}},
+        {"tool": "add_windows", "result": {"available": ["a", "b"]}},
+        {"tool": "add_windows", "result": {"error": "rejected"}},
+    ]
+    pool = {"a": {"path": "a.mp4", "frames": 9}, "b": {"path": "b.mp4", "frames": 3}}
+    assert assets.recently_added_frames(tmp_path, [], pool) == ([], {})
+    paths, keys = assets.recently_added_frames(tmp_path, events, pool)
+    assert keys == {"a": [0, 2, 4, 6, 8], "b": [0, 1, 2]} and paths[0].is_file()
+    assert assets.recently_added_frames(tmp_path, events, pool) == (paths, keys)
+    assert seen == [("a.mp4", keys["a"]), ("b.mp4", keys["b"])]

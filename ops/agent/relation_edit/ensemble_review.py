@@ -161,7 +161,7 @@ def review_cast(folder, version, reference, cuts_total, ask, motion=False, cast=
         ]
         for r in visual["scenes"]
     }
-    mapping = compatible_cast(groups, observed)
+    mapping = None if cast_ids else compatible_cast(groups, observed)
     missing_by_scene = {}
     if cast_ids:
         for row in visual["scenes"]:
@@ -185,7 +185,7 @@ def review_cast(folder, version, reference, cuts_total, ask, motion=False, cast=
         "feasible_from_visible_pairs": not any(missing_by_scene.values())
         if cast_ids
         else mapping is not None,
-        "appearance_only_assignment": mapping,
+        **({"appearance_only_assignment": mapping} if not cast_ids else {}),
         "meaning": "按当前成片可辨外观检查两段关系。若不成立，先区分池中有别的可组合镜头还是需全库找同演员，改入点可能只能修口型。",
     }
     save(folder / f"v{version}-relations.json", result)
