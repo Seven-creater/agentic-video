@@ -502,6 +502,7 @@ def test_review_window_uses_local_evidence_and_records_absolute_coordinates(
         }
     ]
     assert module.remaining([[75, 80]], [result], 2) == [1]
+    assert module.remaining([[75, 80]], [{**result, "out": [75, 80]}], 2) == [1]
     state = {
         "version": 2,
         "reviews": [result],

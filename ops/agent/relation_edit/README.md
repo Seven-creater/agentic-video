@@ -38,3 +38,16 @@ python ops/agent/relation_edit/edit.py B
 选材提名和已有素材说明会随参考记录进入剪辑。参考含结构化对白角色时，剪辑表逐一绑定实际角色 ID，可以留下未知。复看返回片段内的依据帧，工具换算为成片帧，并保留源帧映射。局部改刀后，只能继承画面、声轨和两侧边界仍然相同的逐句观察。旧版关于全片的判断不能随单句继承。
 
 `B/frozen.json` 写明实际交付状态、版本和媒体指纹。预算停止时也可留下可播放的最后一版。用 `blind_readout.py JUDGE_DIR OLD_FILM NEW_FILM` 在独立目录冻结并评两版，脚本会校验音轨相等。测试可先运行 `python -m pytest tests/agent`。历史素材的重放入口见同目录的 `verify_contracts.py` 与 `verify_recovery.py`，前者不请求模型，后者在真实失败草稿之后使用当前 GLM 做修复。
+
+## 锁定画面素材和配音后重剪对白
+
+已有冻结剪辑时，把 `EDIT_RUN_DIR` 指向新的空目录，保留原来的 `EDIT_AUDIO` 和 `DIALOGUE_CLOCK`。使用与时钟指纹一致的原参考视频和父版组目录。父版包含 `state.json`、`frozen.json`、全长源窗以及上一级的 `common.json`。
+
+```sh
+python ops/agent/relation_edit/edit.py B --dialogue-pass "$PARENT_GROUP" --reference-video "$REFERENCE_VIDEO"
+python ops/agent/relation_edit/dialogue_blind.py "$EDIT_RUN_DIR"
+```
+
+制作 GLM 先结合原参考、固定声轨核对对白，再从池内逐帧提取卡通嘴部轮廓，检查开闭动作、演员身份、遮挡和大动作。全画面另做一次不告知目标说者的辨认。剪辑工具接受句号和一或多个口型片段；同一句可以组合多个短段，原地讲话可循环，最后一段可以用到该句结束。渲染后在成片重查同一演员的开闭，分别保留逐帧结果和全画面说者判断。字幕出现、一次张嘴、逐帧有变化各有不同含义。使用原片对齐配音和 30 fps 卡通源窗；其他画风未验证。
+
+`dialogue-state.json`、`dialogue-frozen.json` 和 `ledger/` 可核对实际决定、停止原因和费用。若旧版尚有未验台词，可显式加 `--recheck-dialogue` 从原时间线和账本继续。制作请求和 token 上限由 `SPEECH_REQUEST_LIMIT`、`SPEECH_TOKEN_LIMIT` 控制。独立盲评读取冻结指纹；短句按原速播放，再附上同一目标区间的顺序实帧，保留读不出的结果。

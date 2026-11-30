@@ -259,7 +259,18 @@ class Gateway:
                         + limit
                         + 512
                     )
-                    budget.reserve(req["key"], estimate)
+                    from request_budget import BudgetExceeded
+
+                    unsent = folder / ("not-sent" + suffix + ".json")
+                    try:
+                        budget.reserve(req["key"], estimate)
+                    except BudgetExceeded as error:
+                        save(
+                            unsent,
+                            {"key": req["key"], "sent": False, "reason": str(error)},
+                        )
+                        raise
+                    unsent.unlink(missing_ok=True)
                 with self.slots:
                     import shlex
 

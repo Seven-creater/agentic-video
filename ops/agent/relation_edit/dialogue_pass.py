@@ -1,0 +1,541 @@
+"""A fixed-picture-pool dialogue pass on the normal edit timeline, with source and render evidence."""
+
+import hashlib
+import os
+import shutil
+from pathlib import Path
+
+from request_budget import BudgetExceeded
+from action_io import (
+    UnresolvedDraft,
+    compact,
+    fn,
+    native_action,
+    run_lock,
+    checked_json,
+)
+from audio_clock import check_clock
+from dialogue_clock_review import reconcile
+from media_tools import (
+    audio_hash,
+    checked,
+    expand,
+    ff,
+    inspect,
+    proxy,
+    read,
+    render,
+    save,
+    sha,
+    subrows,
+)
+from model_request import Gateway
+from omni_story.agent.tool_contract import call_receipts
+from omni_story.library.dialogue_mouth_tracks import rendered_mouths_by_actor
+from speech_evidence import prepare
+from speaker_focus import focus_read, attribution
+
+
+def apply_lines(parent, lines, actions, slots, pool, total):
+    """Only requested dialogue intervals change. Each returned frame maps back to a real source frame."""
+    grouped = {}
+    nested = set()
+    for action in actions:
+        n = action["line"]
+        if "uses" in action:
+            if n in grouped or "slot" in action or "frames" in action:
+                raise ValueError("同一句不能混用整组和单段，或提交两组")
+            nested.add(n)
+            grouped[n] = action["uses"]
+        else:
+            if "slot" not in action or n in nested:
+                raise ValueError("每行须有 slot 或 uses，同一句沿用相同写法")
+            grouped.setdefault(n, []).append(
+                {k: v for k, v in action.items() if k != "line"}
+            )
+    pos = 0
+    new = []
+    for n, uses in sorted(grouped.items()):
+        act = {"line": n, "uses": uses}
+        idx = act["line"] - 1
+        if not 0 <= idx < len(lines):
+            raise ValueError("句号越界")
+        line = lines[idx]
+        a, b = line["out"]
+        new += subrows(parent, pos, a)
+        need = b - a
+        for idx2, use in enumerate(act["uses"]):
+            key = use["slot"]
+            if key not in slots:
+                raise ValueError(f"未知口型片段 {key}")
+            slot = slots[key]
+            if slot["actor"] != line["role"]:
+                raise ValueError(
+                    f"句{idx + 1}需要 {line['role']}，口型片段 {key} 属于 {slot['actor']}"
+                )
+            size = slot["end"] - slot["start"]
+            default = need if idx2 == len(act["uses"]) - 1 else min(need, size)
+            length = use.get("frames", default)
+            if type(length) != int or not 1 <= length <= need:
+                raise ValueError(
+                    f"句{idx + 1}剩余 {need} 帧，显式刀长须在 1～{need}。一段循环到句末只需提交一个 slot。"
+                )
+            if not slot["loopable"] and sum(u["slot"] == key for u in act["uses"]) > 1:
+                raise ValueError(f"段 {key} 有明显动作，不可用重复项目绕过循环检查")
+            if size <= 0 or (length > size and not slot["loopable"]):
+                raise ValueError(
+                    f"段 {key} 有 {size} 帧，不能循环这个动作；可缩短并组合其他段"
+                )
+            need -= length
+            while length:
+                count = min(length, size)
+                new.append(
+                    {"source": slot["source"], "start": slot["start"], "frames": count}
+                )
+                length -= count
+        if need:
+            raise ValueError(f"句{idx + 1}尚缺{need}帧")
+        pos = b
+    new += subrows(parent, pos, total)
+    return checked(new, total, pool)
+
+
+def measure(film, cuts, lines, pool, observed, total):
+    case = {
+        "clips": pool,
+        "lines": [
+            {"id": i, "actor": l["role"], "at": l["out"][0], "end": l["out"][1]}
+            for i, l in enumerate(lines, 1)
+        ],
+        "total": total,
+        "fps": 30,
+    }
+    edits = []
+    pos = 0
+    for c in cuts:
+        edits.append({"at": pos, "in": c["start"], "clip": c["source"]})
+        pos += c["frames"]
+    actual = rendered_mouths_by_actor(case, Path("/"), film, edits, observed)
+    rows = []
+    for i, l in enumerate(lines, 1):
+        expected = set(actual[i].get(l["role"], []))
+        others = set().union(*(v for k, v in actual[i].items() if k != l["role"]))
+        rows.append(
+            {
+                "line": i,
+                **l,
+                "frames": l["out"][1] - l["out"][0],
+                "expected_frames": len(expected),
+                "other_only": len(others - expected),
+                "both": len(expected & others),
+                "first_expected": min(expected) if expected else None,
+                "confirmed_frame_numbers": sorted(expected),
+            }
+        )
+    return rows
+
+
+def run(parent, folder, reference, audio, timing, recheck=False):
+    with run_lock(folder):
+        state = read(parent / "state.json")
+        frozen = read(parent / "frozen.json")
+        before = Path(frozen["file"])
+        if sha(before) != frozen["sha256"] or state["cuts"] != frozen["cuts"]:
+            raise ValueError("父版指纹/时间线不符")
+        total, bounds = check_clock(audio, timing)
+        if timing.get("source_sha256") != sha(reference) or audio_hash(
+            before
+        ) != audio_hash(audio):
+            raise ValueError("原参考、时钟或父版配音不匹配")
+        pool = state["pool"]
+        actors = {x["role"]: x["actor"] for x in state["cast"]}
+        common = read(parent.parent / "common.json")
+        contract = {
+            "parent": sha(before),
+            "clock": timing,
+            "source": sha(reference),
+            "dub": audio_hash(audio),
+            "cast": state["cast"],
+            "pool": {k: sha(Path(v["path"])) for k, v in pool.items()},
+        }
+        statefile = folder / "dialogue-state.json"
+        if statefile.exists():
+            now = read(statefile)
+            if now["contract"] != contract:
+                raise ValueError("运行输入已变")
+            freeze = folder / "dialogue-frozen.json"
+            if now["frozen"] and freeze.exists():
+                prior = read(freeze)
+                if not recheck or (
+                    not prior["pending"]
+                    and "attribution" in prior
+                    and all(v["clear"] for v in prior["attribution"])
+                ):
+                    return now
+                save(folder / f"checkpoint-v{now['version']}.json", prior)
+                now["step_limit"] = max(
+                    now.get("step_limit", 8), len(now["events"]) + 4
+                )
+                now["frozen"] = False
+                now.pop("stop", None)
+                now["events"].append(
+                    {
+                        "tool": "recheck_dialogue",
+                        "result": {
+                            "version": now["version"],
+                            "missing": prior["pending"],
+                        },
+                    }
+                )
+                save(statefile, now)
+                freeze.unlink()
+        else:
+            now = {
+                "contract": contract,
+                "version": 0,
+                "cuts": frozen["cuts"],
+                "events": [],
+                "history": [],
+                "frozen": False,
+            }
+            save(statefile, now)
+        gw = Gateway(folder)
+        gw.set_budget(
+            "mouth-",
+            int(os.environ.get("SPEECH_REQUEST_LIMIT", 56)),
+            int(os.environ.get("SPEECH_TOKEN_LIMIT", 350000)),
+        )
+        ref = folder / "reference30.mp4"
+        if not ref.exists():
+            ff(
+                "-i",
+                reference,
+                "-vf",
+                "fps=30,scale=640:-2",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-threads",
+                2,
+                ref,
+            )
+        evidence = folder / "evidence"
+        draft, observed = prepare(
+            gw, evidence, pool, state["cast"], common["reference"], ref, bounds
+        )
+        script = evidence / "dialogue-clock.json"
+        clock = (
+            read(script)
+            if script.exists()
+            else reconcile(
+                gw, evidence, ref, audio, total, draft, timing["lines"], actors
+            )
+        )
+        lines = clock["lines"]
+        slots = {s["id"]: s for v in observed.values() for s in v["slots"]}
+        # Seam difference is a cost shown to the editor. A plain camera change is not proof
+        # that an observed, stationary speaking performance cannot be reused.
+        slot_map = {
+            f"M{i}": {**s, "loopable": s["stable"]}
+            for i, s in enumerate(slots.values(), 1)
+        }
+        save(folder / "speech-slots.json", slot_map)
+        looks = focus_read(gw, evidence, slot_map, pool, actors)
+        save(evidence / "whole-shot-attribution.json", looks)
+        inputs = folder / "input"
+        inputs.mkdir(exist_ok=True)
+        save(inputs / "sources.json", pool)
+        shutil.copyfile(audio, inputs / "line.m4a")
+        if not (folder / "v0.mp4").exists():
+            shutil.copyfile(before, folder / "v0.mp4")
+        while not now["frozen"] and len(now["events"]) < now.get("step_limit", 8):
+            version = now["version"]
+            film = folder / f"v{version}.mp4"
+            stats_file = folder / f"v{version}-mouths.json"
+            if not stats_file.exists():
+                save(
+                    stats_file, measure(film, now["cuts"], lines, pool, observed, total)
+                )
+            scores = read(stats_file)
+            focus = attribution(lines, now["cuts"], slot_map, looks)
+            save(folder / f"v{version}-focus.json", focus)
+            use = {
+                "type": "object",
+                "properties": {
+                    "slot": {"type": "string", "enum": list(slot_map)},
+                    "frames": {"type": "integer", "minimum": 1},
+                },
+                "required": ["slot"],
+                "additionalProperties": False,
+            }
+            change = {
+                "type": "object",
+                "properties": {
+                    "line": {"type": "integer", "minimum": 1, "maximum": len(lines)},
+                    **use["properties"],
+                    "uses": {"type": "array", "items": use, "minItems": 1},
+                },
+                "required": ["line"],
+                "additionalProperties": False,
+            }
+            apply = fn(
+                "edit_dialogue_lines",
+                "修改指定句，可组合几段，可只传slot。中间段默认用一遍，最后一段补齐余长。loopable 可原速循环至配音所需帧数。",
+                {
+                    "version": {"type": "integer", "enum": [version]},
+                    "edits": {"type": "array", "items": change, "minItems": 1},
+                },
+            )
+            finish = fn(
+                "finish_dialogue",
+                "交付当前版本，写出仍未证实的部分。",
+                {
+                    "status": {"type": "string", "enum": ["complete", "incomplete"]},
+                    "reason": {"type": "string", "minLength": 1},
+                },
+            )
+            tools = ([apply] if slot_map else []) + [finish]
+
+            def validate(name, args):
+                if (
+                    name == "finish_dialogue"
+                    and args["status"] == "complete"
+                    and (
+                        any(not s["expected_frames"] for s in scores)
+                        or any(not v["clear"] for v in focus)
+                    )
+                ):
+                    gaps = []
+                    for item, view in zip(scores, focus):
+                        if item["expected_frames"] and view["clear"]:
+                            continue
+                        choices = [
+                            k
+                            for k, slot in slot_map.items()
+                            if slot["actor"] == item["role"]
+                            and looks[k]["primary"] == item["role"]
+                        ]
+                        gaps.append(
+                            {
+                                "line": item["line"],
+                                "out": item["out"],
+                                "mouth_frames": item["expected_frames"],
+                                "clear_primary_frames": view["clear"],
+                                "conflict_frames": view["conflict"],
+                                "available_slots_with_matching_primary": choices,
+                            }
+                        )
+                    raise ValueError(
+                        "尚待核实的开闭或全画面说者："
+                        + compact(gaps)
+                        + "。可选择返修或带缺口停止。"
+                    )
+                if name == "edit_dialogue_lines":
+                    apply_lines(
+                        now["cuts"], lines, args["edits"], slot_map, pool, total
+                    )
+
+            proxy_path = folder / f"v{version}-view.mp4"
+            if not proxy_path.exists():
+                proxy(film, proxy_path)
+            brief = {
+                k: {
+                    f: s[f]
+                    for f in (
+                        "actor",
+                        "source",
+                        "start",
+                        "end",
+                        "loopable",
+                        "seam_pixel_mae",
+                        "why",
+                    )
+                }
+                for k, s in slot_map.items()
+            }
+            comparisons = []
+            # Transfer evidence between utterances of the same actor but retain the version and range.
+            for previous in range(version + 1):
+                prior_scores = read(folder / f"v{previous}-mouths.json")
+                prior_cuts = (
+                    read(folder / f"v{previous}.json")["cuts"]
+                    if previous
+                    else frozen["cuts"]
+                )
+                mapped = expand(prior_cuts)
+                for item in prior_scores:
+                    if not item["confirmed_frame_numbers"]:
+                        continue
+                    witnessed = [mapped[n] for n in item["confirmed_frame_numbers"]]
+                    for k, slot in slot_map.items():
+                        if slot["actor"] != item["role"]:
+                            continue
+                        n = sum(
+                            src == slot["source"]
+                            and slot["start"] <= frame < slot["end"]
+                            for src, frame in witnessed
+                        )
+                        if not n:
+                            continue
+                        best = brief[k].get("render_witness")
+                        if not best or n > best["verified_frames"]:
+                            brief[k]["render_witness"] = {
+                                "version": previous,
+                                "line": item["line"],
+                                "verified_frames": n,
+                            }
+            for item in scores:
+                if item["expected_frames"] == 0:
+                    choices = [
+                        k
+                        for k, slot in brief.items()
+                        if slot["actor"] == item["role"] and slot.get("render_witness")
+                    ]
+                    comparisons.append(
+                        {
+                            "line": item["line"],
+                            "same_actor_seen_speaking_in_render": choices,
+                        }
+                    )
+            for k, s in slot_map.items():
+                brief[k]["length"] = s["end"] - s["start"]
+                brief[k]["full_frame_primary"] = looks[k]
+            restart_counts = []
+            for line in lines:
+                replay = subrows(now["cuts"], *line["out"])
+                count = len(replay) - len(
+                    {(row["source"], row["start"]) for row in replay}
+                )
+                restart_counts.append(count)
+            prompt = (
+                "你在锁定原音、选材和演员的成片上修对白。先带声看当前片，先后两对交谈者要能理解。"
+                "每句优先让该说者确实动嘴。允许局部原地说话动作循环；可同一段用于不同句，也可用多个短段组合。"
+                "若上一版对同一发言人测到动嘴而本版变成0，要对照其源段和当前片再决定。已剪好的句可保留。seam_pixel_mae越大接缝越明显，优先平顺的循环，最后一段省略frames会贴合整句。没有嘴部证据的句可留原画，未改的句保留不动。减少错人、跳动作、短周期反复和多余切换，保留有用的同框。"
+                "同框时目标嘴虽动，但另一个演员若更抢眼观众仍会认错；看每段full_frame_primary。整句维持原地同框、允许循环。全画面无法归属时诚实交付缺口。附片当前版；实测是指定演员嘴部轨迹在渲染后再次检出的帧数，有漏检。比较后决定改还是交付。"
+                + compact(
+                    {
+                        "当前版本": version,
+                        "演员": actors,
+                        "候选": brief,
+                        "相同演员已在其他句或版本成功的口型段": comparisons,
+                        "按同框所有人比较后的逐句主说者依据": focus,
+                        "各句内从同一入点重新开始次数": restart_counts,
+                        "逐句": [
+                            {
+                                k: v
+                                for k, v in l.items()
+                                if k not in ("why", "confirmed_frame_numbers")
+                            }
+                            for l in scores
+                        ],
+                        "时钟不确定": clock.get("uncertain"),
+                        "最近回执": [e["result"] for e in now["events"][-2:]],
+                    }
+                )
+            )
+            i = len(now["events"])
+            digest = hashlib.sha256(
+                compact([prompt, tools, now["history"]]).encode()
+            ).hexdigest()[:12]
+            try:
+                name, args, msg = native_action(
+                    gw,
+                    f"mouth-edit-{i}-{digest}",
+                    prompt,
+                    tools,
+                    validate,
+                    [proxy_path],
+                    limit=3000,
+                    history=now["history"],
+                )
+            except BudgetExceeded as exc:
+                now.update(frozen=True, stop="budget", reason=str(exc))
+                break
+            except UnresolvedDraft as error:
+                now["events"].append({"tool": "rejected", "result": error.receipt})
+                now["history"] = error.history
+                save(statefile, now)
+                continue
+            if name == "finish_dialogue":
+                receipt = {
+                    "version": version,
+                    "status": args["status"],
+                    "reason": args["reason"],
+                    "file_sha": sha(film),
+                }
+                now["frozen"] = True
+            else:
+                cuts = apply_lines(
+                    now["cuts"], lines, args["edits"], slot_map, pool, total
+                )
+                changes = [
+                    i
+                    for i, (a, b) in enumerate(zip(expand(now["cuts"]), expand(cuts)))
+                    if a != b
+                ]
+                receipt = {
+                    "version": version,
+                    "changed_lines": [],
+                    "changed_frames": 0,
+                    "file_sha": sha(film),
+                }
+                if changes:
+                    new = folder / f"v{version + 1}.mp4"
+                    render(folder, cuts, new, total=total)
+                    changed = set(changes)
+                    affected = [
+                        n
+                        for n, l in enumerate(lines, 1)
+                        if any(i in changed for i in range(*l["out"]))
+                    ]
+                    receipt.update(
+                        version=version + 1,
+                        changed_lines=affected,
+                        changed_frames=len(changes),
+                        file_sha=sha(new),
+                    )
+                    now.update(version=version + 1, cuts=cuts)
+                    save(folder / f"v{version + 1}.json", {"cuts": cuts, **receipt})
+                else:
+                    receipt["reason"] = "逐帧相同，已复用当前版；可直接结束或换其他段"
+            now["events"].append(
+                {
+                    "tool": name,
+                    "args": args,
+                    "call_id": msg["tool_calls"][0]["id"],
+                    "result": receipt,
+                }
+            )
+            now["history"] = call_receipts(msg, receipt)
+            save(statefile, now)
+            if now["frozen"]:
+                break
+        if not now["frozen"]:
+            now.update(frozen=True, stop="step_budget")
+        film = folder / f"v{now['version']}.mp4"
+        stats = folder / f"v{now['version']}-mouths.json"
+        if not stats.exists():
+            save(stats, measure(film, now["cuts"], lines, pool, observed, total))
+        save(statefile, now)
+        final_focus = attribution(lines, now["cuts"], slot_map, looks)
+        missing_motion = [l["line"] for l in read(stats) if not l["expected_frames"]]
+        missing_primary = [l["line"] for l in final_focus if not l["clear"]]
+        save(
+            folder / "dialogue-frozen.json",
+            {
+                "version": now["version"],
+                "sha256": sha(film),
+                "file": str(film),
+                "stop": now.get("stop", "model"),
+                "attribution": final_focus,
+                "pending_motion": missing_motion,
+                "pending_primary": missing_primary,
+                "pending": sorted(set(missing_motion + missing_primary)),
+            },
+        )
+        return now

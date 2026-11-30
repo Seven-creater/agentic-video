@@ -178,11 +178,21 @@ def remaining(cues, reviews, version):
         for rec in reviews:
             if rec["version"] != version or rec["silent"]:
                 continue
-            if any(
-                v["n"] == i and identified(v["who"]) and identified(v["evidence"])
-                for v in rec["observed"]["lines"]
-            ):
-                spans.append((max(a, rec["out"][0]), min(b, rec["out"][1])))
+            for line in rec["observed"]["lines"]:
+                if (
+                    line["n"] != i
+                    or not identified(line["who"])
+                    or not identified(line["evidence"])
+                ):
+                    continue
+                evidence = line.get("out")
+                if isinstance(evidence, list) and len(evidence) == 2:
+                    spans.append(
+                        (
+                            max(a, rec["out"][0], evidence[0]),
+                            min(b, rec["out"][1], evidence[1]),
+                        )
+                    )
         end = a
         for lo, hi in sorted(spans):
             if lo > end:
@@ -468,7 +478,12 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
         )
         anchor = {
             "type": "object",
-            "properties": {"source": source, "start": I, "frames": I, "beat": S},
+            "properties": {
+                "source": source,
+                "start": I,
+                "frames": {"type": "integer", "minimum": 1, "maximum": 60},
+                "beat": S,
+            },
             "required": ["source", "start", "frames", "beat"],
             "additionalProperties": False,
         }
@@ -1012,11 +1027,6 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
         if name in ("submit_timeline", "patch_timeline") and "error" not in receipt:
             state.pop("pending_draft", None)
         state["history"] = call_receipts(message, receipt)
-        if "individual_results" in receipt:
-            for item in state["history"][1:]:
-                item["content"] = compact(
-                    receipt["individual_results"][item["tool_call_id"]]
-                )
         save(stored, state)
         if state["status"] != "running":
             break
@@ -1041,5 +1051,33 @@ if __name__ == "__main__":
         action="store_true",
         help="在同一账本的新累计额度内继续未完成的时间线",
     )
+    cli.add_argument(
+        "--dialogue-pass",
+        type=Path,
+        metavar="PARENT_GROUP",
+        help="锁定父版选材和原声，按实际发言及源嘴部实帧重剪",
+    )
+    cli.add_argument(
+        "--recheck-dialogue",
+        action="store_true",
+        help="从已冻结的未解决对白继续，保留父版与原账本",
+    )
+    cli.add_argument(
+        "--reference-video", type=Path, help="与固定配音时钟对应的原参考视频"
+    )
     a = cli.parse_args()
-    work(a.group, a.resume_rejected, a.recheck_cast, a.resume_budget)
+    if a.dialogue_pass:
+        if not a.reference_video:
+            cli.error("--dialogue-pass 需要 --reference-video")
+        from dialogue_pass import run
+
+        run(
+            a.dialogue_pass,
+            r,
+            a.reference_video,
+            Path(os.environ["EDIT_AUDIO"]),
+            read(Path(os.environ["DIALOGUE_CLOCK"])),
+            a.recheck_dialogue,
+        )
+    else:
+        work(a.group, a.resume_rejected, a.recheck_cast, a.resume_budget)

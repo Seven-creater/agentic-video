@@ -97,6 +97,7 @@ def native_action(
     batch_inspections=False,
     batch_searches=False,
     batch_reviews=False,
+    split_observation=None,
 ):
     history = list(history)
     draft = (pending or {}).get("draft")
@@ -161,6 +162,31 @@ def native_action(
         try:
             calls = msg.get("tool_calls") or []
             kinds = {c["function"]["name"] for c in calls}
+            if len(calls) > 1 and split_observation and kinds == {split_observation}:
+                # Read-only image fields can arrive as separate proposals. Preserve original
+                # call IDs and validate the whole record before publishing any observation.
+                merged = {}
+                if len({c["id"] for c in calls}) != len(calls):
+                    raise ValueError("重复调用编号")
+                for c in calls:
+                    part = json.loads(c["function"]["arguments"])
+                    if (
+                        not isinstance(part, dict)
+                        or not part
+                        or merged.keys() & part.keys()
+                    ):
+                        raise ValueError("观察项重复、为空或不是对象，未发表")
+                    merged.update(part)
+                single = {
+                    **calls[0],
+                    "function": {**calls[0]["function"], "arguments": compact(merged)},
+                }
+                name, args = parse_call(
+                    {**choice, "message": {**msg, "tool_calls": [single]}}, offered
+                )
+                if verify:
+                    verify(name, args)
+                return name, args, msg
             if len(calls) > 1 and (
                 (batch_inspections and kinds == {"inspect_source"})
                 or (batch_searches and kinds == {"search_windows"})

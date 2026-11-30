@@ -125,14 +125,19 @@ def validate_cast_proof(rows, groups, sampled, selected, partial, allowed=None):
             or look.strip() in {"?", "未知"}
         ):
             raise ValueError("未知请记入缺口；实证需写可辨认外观与动作")
-        if role in appearances and appearances[role] != look.strip():
+        # Some observers append a continuity annotation to the same identity.
+        # Retain physical qualifiers (衣着/配饰) that may distinguish different actors.
+        identity = re.sub(r"[（(]同一外观[）)]$", "", look.strip()).strip()
+        if not identity:
+            raise ValueError("需可辨认的演员外观")
+        if role in appearances and appearances[role] != identity:
             raise ValueError(
                 f"{role} 跨场换了外观 {appearances[role]} / {look}。换窗、用相同视觉身份或保留缺口"
             )
-        key = (scene, look.strip())
+        key = (scene, identity)
         if key in seen and seen[key] != role:
             raise ValueError(f"{scene} 中两个不同互动角色使用同一外观")
-        seen[key], appearances[role] = role, look.strip()
+        seen[key], appearances[role] = role, identity
         missing.discard((scene, role))
     if missing and not partial:
         raise ValueError(f"以下主场人物缺少来源 {sorted(missing)}")

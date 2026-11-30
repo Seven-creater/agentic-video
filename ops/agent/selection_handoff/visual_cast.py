@@ -110,6 +110,9 @@ def choose(gateway, root, film, group, reference, catalog):
     history = []
     path = folder / "ensemble-events.json"
     events = read(path) if path.exists() else []
+    if events and events[-1]["tool"] == "confirm_cast":
+        save(saved, events[-1]["receipt"])
+        return events[-1]["receipt"]
     results = {}
     for e in events:
         if e["tool"] == "inspect_windows":
@@ -123,9 +126,11 @@ def choose(gateway, root, film, group, reference, catalog):
                 active = list(result["shown_frames"])
                 look(active)
     if events:
+        if events[-1].get("message"):
+            history = call_receipts(events[-1]["message"], events[-1]["receipt"])
         rejected = sorted(
             (root / "ledger").glob(
-                f"ensemble-{film}-{group}-*{len(events)}*/rejected.json"
+                f"ensemble-{film}-{group}-visual-{len(events)}-fix*/rejected.json"
             ),
             key=lambda p: p.stat().st_mtime,
         )
@@ -162,10 +167,10 @@ def choose(gateway, root, film, group, reference, catalog):
 
     for i in range(len(events), 14):
         prompt = (
-            "你是唯一的剪辑师。从全库选择能重新配原对白的演员组合。当前提名只是起点。比较实帧，两场共用人物须有同一可见外观，换搭档也要有肉眼可见的区别。"
+            "你是唯一的剪辑师。从全库选择能重新配原对白的演员组合。当前提名只是起点。比较实帧，各主场共用人物须有同一可见外观，换搭档也要有肉眼可见的区别。"
             "截图下方的编号是源帧。look是你给演员起的稳定外观名；同一人沿用同一名，visible说清该帧究竟看见什么。"
             "目录标签可能错，实帧优先。过场、单人特写、反应镜可以组合。若眼前素材拼不出关系，可按已选人物搜其他搭档；"
-            "优先两场关系能用的实帧。地点、手机、眼镜等原片物件都可替换，原场地不必再搜。搜索会显示命中窗的实帧，若够用可以马上交接。无解可带缺口。"
+            "优先能交代各场互动的实帧。地点和道具可替换，原场地不必再搜。搜索会显示命中窗的实帧，若够用可以马上交接。无解可带缺口。"
             + compact(
                 {
                     "main_scenes": reference["scenes"],
@@ -258,20 +263,24 @@ def choose(gateway, root, film, group, reference, catalog):
                     allowed,
                 ),
             }
-            save(saved, result)
             receipt = result
         if name in ("parallel_search", "search_windows"):
             preview = preview_hits(receipt)
             if preview:
                 active = preview
-        events.append({"tool": name, "args": args, "receipt": receipt})
+        events.append(
+            {
+                "tool": name,
+                "args": args,
+                "receipt": receipt,
+                "message": {"tool_calls": msg["tool_calls"]},
+            }
+        )
         save(folder / "ensemble-events.json", events)
         if name == "confirm_cast":
+            save(saved, result)
             return result
         history = call_receipts(msg, receipt)
-        for h in history[1:]:
-            if "individual_results" in receipt:
-                h["content"] = compact(receipt["individual_results"][h["tool_call_id"]])
         for outcome in receipt.get("individual_results", {"one": receipt}).values():
             results.update(outcome.get("windows", {}))
     raise ValueError("组合核对达到预算，GLM未确认任何交接")

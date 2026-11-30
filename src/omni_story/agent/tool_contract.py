@@ -35,11 +35,22 @@ def call_receipts(message, receipt):
         "content": message.get("content"),
         "tool_calls": calls,
     }
+    individual = (
+        receipt.get("individual_results") if isinstance(receipt, dict) else None
+    )
     replies = [
         {
             "role": "tool",
             "tool_call_id": call["id"],
-            "content": json.dumps(receipt, ensure_ascii=False),
+            "content": json.dumps(
+                individual.get(
+                    call["id"],
+                    {"executed": False, "error": "missing_individual_receipt"},
+                )
+                if isinstance(individual, dict)
+                else receipt,
+                ensure_ascii=False,
+            ),
         }
         for call in calls
     ]
