@@ -773,7 +773,18 @@ def main():
     p.add_argument("--dialogue-sheet", type=Path, help="可选的已校对原句和配词表")
     p.add_argument("--through", help="保留至哪句参考原话")
     p.add_argument("--intent", help="要保住的段落和允许的轻微改动")
+    p.add_argument("--turn-inputs", type=Path, help="固定配音逐句复看与局部返修所用的素材、原剪辑和录音清单；--parent 指向 case.json 所在目录")
+    p.add_argument("--cache", type=Path, help="可复用的源帧缓存目录")
     args = p.parse_args()
+    if args.turn_inputs:
+        from .dialogue_turn_loop import run as run_turns
+        if not args.server:
+            p.error("--turn-inputs requires --server")
+        if args.follow_reference or args.dialogue_sheet or args.through:
+            p.error("选择固定配音返修或参考剧本改编的一种模式")
+        args.case_dir, args.output = args.parent, args.run
+        args.cache = args.cache or args.run / "source-cache"
+        return run_turns(args)
     if args.follow_reference or args.dialogue_sheet or args.through:
         from .reference_scene import run as run_passage
 

@@ -3,6 +3,8 @@
 import re
 from fractions import Fraction
 
+from omni_story.agent.source_frames import trace as trace
+
 
 def recover_samples(existing, raw, legend):
     """Restore sampled frames lost because a vision response used named fields."""
@@ -52,45 +54,6 @@ def visible_run(rows, participants, step=15):
         else:
             previous = None
     return longest
-
-
-def trace(cuts, pool, maps, reusable=()):
-    """Count each repeated output frame once, including overlapping windows with different IDs."""
-    history = {}
-    output = 0
-    rows = []
-    for index, cut in enumerate(cuts):
-        shot, offset, n = cut["shot"], cut["offset"], cut["frames"]
-        if offset < 0 or n <= 0 or offset + n > len(maps[shot]["pts"]):
-            raise ValueError(f"Invalid playable range for {shot}")
-        sha = pool[shot]["source_sha"]
-        tb = Fraction(maps[shot]["time_base"])
-        seen, previous, allowed = 0, set(), 0
-        for relative, pts in enumerate(maps[shot]["pts"][offset : offset + n], offset):
-            key = (sha, pts * tb)
-            if key in history:
-                seen += 1
-                previous.add(history[key])
-                # A stable reply can recur after a cutaway. Adjacent repeated frames still need a new in-point.
-                if history[key] != index - 1 and any(
-                    s == shot and a <= relative < b for s, a, b in reusable
-                ):
-                    allowed += 1
-            history[key] = index
-        rows.append(
-            {
-                "cut": index + 1,
-                "output": [output, output + n],
-                "shot": shot,
-                "offset": offset,
-                "repeated": seen,
-                "reusable": allowed,
-                "unapproved": seen - allowed,
-                "earlier_cuts": sorted(v + 1 for v in previous),
-            }
-        )
-        output += n
-    return rows
 
 
 def performance_options(spans, pool, maps, phase, people, cues, prefix, limit=8):

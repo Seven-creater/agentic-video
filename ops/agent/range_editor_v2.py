@@ -2,16 +2,14 @@
 import argparse
 import json
 from pathlib import Path
-from urllib.error import HTTPError
 
 import cut_draft
 import frozen_menu_v1 as legacy
 from cut_draft import CutDraft
 from omni_story.agent.frozen_timeline import align
-from omni_story.agent.recorded_edit import Decisions, read
+from omni_story.agent.recorded_edit import Decisions, read, request_tools
 from omni_story.agent.session import digest
 from omni_story.library.state import write_json
-from omni_story.library.question_first import http_post
 
 GUIDE = legacy.GUIDE + (' 镜号是绑定真实素材的稳定窗口ID。offset取窗口内合法整数帧，区间含两端。'
     '首次submit按刀号顺序交全批。工具退回时已留住可行刀，只补错误刀；也可同时修改前面已留的刀。')
@@ -46,29 +44,9 @@ def observation(source):
     return source.get('observation') or ' '.join([source.get('action',''),source.get('speech','')])
 
 
-def call_model(client, folder, key, messages):
-    payload = dict(model=client.model,messages=messages,tools=legacy.tools_schema(False),
-                   tool_choice='auto',temperature=0.2,max_tokens=1800,thinking={'type':'disabled'})
-    receipt = folder/(key+'.json')
-    stamp = receipt.with_suffix('.sent')
-    request = digest(payload)
-    if receipt.exists():
-        if read(stamp)['request'] != request:
-            raise RuntimeError('Payload changed during replay')
-        return read(receipt)
-    try:
-        with stamp.open('x') as f:
-            json.dump({'request':request},f)
-    except FileExistsError:
-        raise RuntimeError(f'Unknown provider outcome, check {stamp}')
-    try:
-        reply = http_post(client.url,{'Authorization':'Bearer '+client.key,'Content-Type':'application/json'},payload)
-    except HTTPError as e:
-        reply={'error':{'code':e.code}}
-    for c in reply.get('choices',[]):
-        c.get('message',{}).pop('reasoning_content',None)
-    write_json(receipt,reply)
-    return reply
+def call_model(client, folder, key, messages, tools=None):
+    schema = legacy.tools_schema(False) if tools is None else tools
+    return request_tools(client, folder, key, messages, schema)
 
 
 def run(data, folder, group, server, steps=7):

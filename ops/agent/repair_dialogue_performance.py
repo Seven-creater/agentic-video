@@ -17,8 +17,6 @@ from omni_story.agent.frozen_timeline import align
 from omni_story.agent.recorded_edit import Decisions, read
 from omni_story.agent.session import digest
 from omni_story.agent.visual_story import source_rows
-from omni_story.api import QwenAPI
-from omni_story.library.contracts import parse_model_json
 from omni_story.library.state import write_json
 
 
@@ -53,44 +51,7 @@ def proxy(src, dest, silent):
     return dest
 
 
-def vision_json(text):
-    clean = text.strip()
-    if clean.startswith("```"):
-        clean = clean.split("\n", 1)[-1].removesuffix("```").strip()
-    try:
-        value = json.loads(clean)
-    except json.JSONDecodeError:
-        return parse_model_json(text)
-    if not isinstance(value, (list, dict)):
-        raise TypeError("Expected structured vision evidence")
-    return value
-
-
-def watch(folder, name, film, prompt, fps=8):
-    folder.mkdir(parents=True, exist_ok=True)
-    key = digest([hashlib.sha256(film.read_bytes()).hexdigest(), prompt, fps])
-    target = folder / (name + "-" + key[:12] + ".json")
-    if not target.exists():
-        api = QwenAPI()
-        marker = target.with_suffix(".sent")
-        with marker.open("x") as f:
-            json.dump(
-                {"key": key, "prompt": prompt, "model": api.cfg["model"], "fps": fps},
-                f,
-                ensure_ascii=False,
-            )
-        reply = api.request(prompt, media=film, fps=fps, tokens=2800)
-        body = json.loads(reply["body_text"])
-        write_json(
-            target,
-            {
-                "model": body.get("model"),
-                "usage": body.get("usage"),
-                "status": reply["http_status"],
-                "reply": body["choices"][0]["message"]["content"],
-            },
-        )
-    return vision_json(read(target)["reply"])
+from omni_story.agent.turn_watch import vision_json, watch
 
 
 def choose(model, stage, task, payload, options, n):
@@ -324,7 +285,7 @@ def main():
     for k in ("case-dir", "output", "manifest", "cache", "server"):
         parser.add_argument("--" + k, type=Path, required=True)
     parser.add_argument(
-        "--stage", choices=("prepare", "edit", "review", "run"), default="run"
+        "--stage", choices=("prepare", "edit", "review", "run", "turn-loop"), default="run"
     )
     parser.add_argument(
         "--score-phases",
@@ -332,12 +293,19 @@ def main():
         nargs="*",
         help="Dialogue phase indices to verify on screen",
     )
+    parser.add_argument("--turn-inputs", type=Path, help="冻结原剪辑、素材池和逐句 WAV 的清单")
+    parser.add_argument("--rounds", type=int, choices=range(1, 7), default=3)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     if not os.environ.get("DASHSCOPE_API_KEY"):
         os.environ["DASHSCOPE_API_KEY"] = read(
             args.server.with_name("credentials.json")
         )["DASHSCOPE_API_KEY"]
+    if args.stage == "turn-loop":
+        if not args.turn_inputs:
+            parser.error("--stage turn-loop requires --turn-inputs")
+        from omni_story.agent.dialogue_turn_loop import run
+        return run(args)
     manifest = read(args.manifest)
     input_files = [
         args.case_dir / "case.json",

@@ -23,6 +23,31 @@ def read(path):
     return json.loads(Path(path).read_text())
 
 
+def request_tools(client, folder, key, messages, tools):
+    payload = dict(model=client.model,messages=messages,tools=tools,
+                   tool_choice='auto',temperature=0.2,max_tokens=1800,thinking={'type':'disabled'})
+    receipt = folder/(key+'.json')
+    stamp = receipt.with_suffix('.sent')
+    request = digest(payload)
+    if receipt.exists():
+        if read(stamp)['request'] != request:
+            raise RuntimeError('Payload changed during replay')
+        return read(receipt)
+    try:
+        with stamp.open('x') as f:
+            json.dump({'request':request},f)
+    except FileExistsError:
+        raise RuntimeError(f'Unknown provider outcome, check {stamp}')
+    try:
+        reply = http_post(client.url,{'Authorization':'Bearer '+client.key,'Content-Type':'application/json'},payload)
+    except HTTPError as e:
+        reply={'error':{'code':e.code}}
+    for c in reply.get('choices',[]):
+        c.get('message',{}).pop('reasoning_content',None)
+    write_json(receipt,reply)
+    return reply
+
+
 class Decisions:
     """Reuse accepted decisions for identical inputs and revalidate on every read."""
 
