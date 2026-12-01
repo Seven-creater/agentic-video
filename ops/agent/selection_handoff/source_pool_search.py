@@ -95,7 +95,7 @@ INT={"type":"integer","minimum":0}
 NUM={"type":"number","minimum":0}
 LIMITS={"steps":14,"calls":34,"tokens":240000}
 OBS="只观察附件中的连续无声源画面，供未来未知任务查询。不猜原台词，不编人物名。用中文 JSON 回答 {place,actors,interaction,limits,events:[{a,b,seen}]}，前四项是简短字符串，后项是按附件相对秒标记的可见动作、同框、听说/换镜和疑点，覆盖变化。辨不出开口或朝向请明确。"
-BRIEF="你是单一 GLM 选材师。为本参考找能在后期用原配音剪成故事的一组源画面。看整场是否站得住，同一对人的对话关系优先；原话、衣着、情绪可替换。可保留同框长镜或复用自然的对白近景。按需要搜索全库、翻页、查看相邻窗口或连续原片，自主决定何时够剪。有够用的组合即交接或如实报缺。真实可用时长含自然可复用的区段，不要求时长等同参考。画面合适更重要。观察卡仅是以前的源画面观察，可能不适合当前任务。窗口目录的文字也可能不准，结合连续画面独立判断。只应提交本轮看过的源片，用附件相对秒选可用范围，未提交的片段不会出现在交付里。一次一个工具。"
+BRIEF="你是单一 GLM 选材师。这是一部用动画素材另配参考原声的新作品。R1/R2等仅是同一个参考内部的角色序号；请自己挑任何适合的动画外观承接其对话。为本参考找能在后期用原配音剪成故事的一组源画面。看整场是否站得住，同一对人的对话关系优先；原话、衣着、情绪可替换。可保留同框长镜或复用自然的对白近景。按需要搜索全库、翻页、查看相邻窗口或连续原片，自主决定何时够剪。有够用的组合即交接或如实报缺。真实可用时长含自然可复用的区段，不要求时长等同参考。画面合适更重要。观察卡仅是以前的源画面观察，可能不适合当前任务。窗口目录的文字也可能不准，结合连续画面独立判断。只应提交本轮看过的源片，用附件相对秒选可用范围，未提交的片段不会出现在交付里。一次一个工具。"
 
 
 def tools_for(watched):
@@ -118,19 +118,36 @@ def observe(gw,key,path,duration):
     return checked_json(gw,key,OBS+f" 时长 {duration:.2f} 秒。",valid,[path],limit=1650,attempts=2)
 
 
+def dialogue_shape(ref):
+    """Preserve the relationship graph and turn clock; source casting is open for this diagnostic."""
+    people = {}
+    def role(original):
+        if not original or original == "?":
+            return "?"
+        if original not in people:
+            people[original] = f"R{len(people)+1}"
+        return people[original]
+    scenes = [{"id": s["id"], "source_seconds": [s["a"], s["b"]],
+               "mode": s.get("mode"), "participants": [role(x) for x in s["people"]]}
+              for s in ref["scenes"]]
+    turns = [{"scene": t.get("scene"), "speaker": role(t.get("speaker")),
+              "listener": role(t.get("listener")), "out": [t.get("a"), t.get("b")]}
+             for t in ref.get("turns", [])]
+    return {"scenes": scenes, "turns": turns}
+
+
 def run(folder, catalog_path, reference, memory=None):
     folder.mkdir(parents=True,exist_ok=True)
     cat=Catalog(read(catalog_path))
     catalog_sha=sha(catalog_path)
     ref=read(reference)["record"]
-    target={"scenes":[{k:s[k] for k in ("id","a","b","mode","people","goal","flex") if k in s} for s in ref["scenes"]],
-            "turns":[{k:t[k] for k in ("scene","speaker","listener","text") if k in t} for t in ref.get("turns",[])]}
+    target=dialogue_shape(ref)
     with run_lock(folder):
         start=time.time()
         cards=read(memory) if memory else {}
         if cards and (cards["catalog_sha"]!=catalog_sha or cards["reference_sha"]==sha(reference)):
             raise ValueError("经验来源与测试输入不兼容")
-        contract={"catalog":catalog_sha,"reference":sha(reference),"memory":sha(memory) if memory else None,"limits":LIMITS}
+        contract={"catalog":catalog_sha,"reference":sha(reference),"handoff":"dialogue-shape-v1","memory":sha(memory) if memory else None,"limits":LIMITS}
         path=folder/"state.json"
         state=read(path) if path.exists() else {"contract":contract,"start":start,"events":[],"watched":{},"end":None}
         if state["contract"]!=contract:raise ValueError("输入已变更")
