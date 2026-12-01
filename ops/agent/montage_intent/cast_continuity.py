@@ -74,7 +74,7 @@ def window_search(windows, actors, query, offset=0, limit=12, bindings=()):
         # Keep exact results separate. Alternative windows may be inspected, never auto-selected.
         fallback = window_search(windows,[a for a in actors if a in known],query,offset,limit)
         nearby = sorted({a for hit in fallback["windows"].values() for a in hit["people"]})
-        return {"total":0,"offset":offset,"windows":{},"status":"unknown_catalog_actor",
+        return {"total":None,"strict_search_executed":False,"library_exhausted":False,"offset":offset,"windows":{},"status":"unknown_catalog_actor",
                 "unmatched":unknown,"available_labels_in_suggestions":nearby,
                 "suggested_windows":fallback["windows"],"alternative_total":fallback["total"],
                 "hint":"actors 需填库内标签。剧情角色ID不等于目录标签。可点看建议窗、自选上列标签，或清空actors按外观词搜。"}
@@ -99,6 +99,9 @@ def window_search(windows, actors, query, offset=0, limit=12, bindings=()):
         rows.append((pair_only, reciprocal, hits, k))
     rows.sort(key=lambda x: (-int(x[0]), -int(x[1]), -x[2], x[3]))
     return {
+        "status": "catalog_hits" if rows else "no_matching_catalog_rows",
+        "strict_search_executed": True,
+        "count_scope": "目录过滤命中数；尚未核实可剪性",
         "total": len(rows),
         "offset": offset,
         "windows": {
@@ -113,6 +116,27 @@ def window_search(windows, actors, query, offset=0, limit=12, bindings=()):
     }
 
 
+def candidate_access(result, pool, inspect_tool):
+    """Expose the actual edit prerequisite on the receipt where a candidate is discovered."""
+    hits = result.get("windows", {}).keys() | result.get("suggested_windows", {}).keys()
+    available = hits.intersection(pool)
+    result["already_available"] = sorted(available)
+    result["catalog_only"] = sorted(hits - available)
+    if result["catalog_only"]:
+        key = result["catalog_only"][0]
+        arguments = (
+            {"id": key, "why": "填写要核实的关系"}
+            if inspect_tool == "inspect_dialogue_window"
+            else {"ids": [key]}
+        )
+        result["inspection_example"] = {
+            "tool": inspect_tool,
+            "args": arguments,
+            "scope": "示例参数，仅在决定使用该候选时取回，可选其他命中",
+        }
+    return result
+
+
 def search_memory(events, windows, pool, cuts):
     seen_queries = {}
     used = {c["source"] for c in cuts}
@@ -121,7 +145,7 @@ def search_memory(events, windows, pool, cuts):
         if event["tool"] == "parallel_search":
             jobs = [
                 (q["args"], receipt.get("individual_results", {}).get(q.get("id")))
-                for q in event["args"]["queries"]
+                for q in event["args"]["queries"] if "args" in q
             ]
         elif event["tool"] == "search_windows":
             jobs = [(event["args"], receipt)]
@@ -138,6 +162,8 @@ def search_memory(events, windows, pool, cuts):
             candidates = hits["windows"]
             seen_queries[key] = {
                 "query": q,
+                "status": hits.get("status"),
+                "suggested_windows": list(hits.get("suggested_windows", {}))[:4],
                 "total": hits["total"],
                 "for_comparison": dict(list(candidates.items())[:4]),
                 "now_in_pool": [k for k in candidates if k in pool],
@@ -149,7 +175,7 @@ def search_memory(events, windows, pool, cuts):
 def parallel_search(windows, queries, bindings=()):
     return {
         "individual_results": {
-            q["id"]: window_search(
+            q["id"]: {"executed": False, "error": q["error"]} if "error" in q else window_search(
                 windows,
                 q["args"]["actors"],
                 q["args"]["query"],

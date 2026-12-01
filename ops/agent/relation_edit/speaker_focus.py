@@ -19,14 +19,38 @@ def actor_labels(actors):
 
 
 def observed_role(appearance, actors):
+    if not isinstance(appearance, str) or not appearance.strip():
+        return "?"
     if appearance in ("?", "multiple"):
         return appearance
+    # A strictly delimited location or motion annotation is evidence, not an alias.
+    # Never discard an appearance discriminator, e.g. a blue hat, even inside brackets.
+    suffix = re.fullmatch(r"(.+?)[（(]([^()（）]+)[）)]", appearance)
+    if suffix:
+        note = suffix[2].strip()
+        if re.fullmatch(
+            r"(?:站在|坐在|位于)[^，,。；;]{1,18}(?:[，,](?:嘴部|嘴巴|口型)[^，,。；;]{0,16})?(?:[，,]似在讲话)?|(?:嘴部|嘴巴|口型)(?:在动|开合|有张合变化|逐帧有张合变化)",
+            note,
+        ) and not re.search(
+            r"帽|头饰|盔|发色|发型|蝴蝶结|条纹|围巾|穿着|戴|颜色|另一|不像|疑似换人|换成|旁边的|背后的",
+            note,
+        ):
+            appearance = suffix[1].strip()
     roles = [
         role for role, label in actor_labels(actors).items() if appearance == label
     ]
     if len(roles) == 1:
         return roles[0]
     return "?" if roles else "unbound:" + appearance
+
+
+def bind_observations(looks, actors):
+    """Derive identities from the original visible labels, including older cached observations."""
+    for row in looks.values():
+        for label, role in (("observed_actor", "primary"), ("observed_other", "other")):
+            if label in row:
+                row[role] = observed_role(row[label], actors)
+    return looks
 
 
 def focus_read(gw, folder, slots, pool, actors):
@@ -60,7 +84,7 @@ def focus_read(gw, folder, slots, pool, actors):
         ).hexdigest()[:12]
         path = folder / ("focus-" + key + ".json")
         if path.is_file():
-            result.update(read(path)["looks"])
+            result.update(bind_observations(read(path)["looks"], actors))
             continue
         actor = {"type": "string", "minLength": 1}
         obj = {
@@ -85,7 +109,7 @@ def focus_read(gw, folder, slots, pool, actors):
         msg = (
             "你没有台词或预期说者。每张图是一段无声画面的连续采样。只看整个镜头，普通观众最容易看出谁在说话？"
             "比较所有人的嘴，尤其双人同框。不要只按谁在画面中央、谁是特写或谁在微笑；分清角色身份靠耳朵与头饰。"
-            "primary、other只写可见外观。与给定外观确实一致才原样照录；其他演员自由写外观。勿填剧情角色或猜目录编号。如果多人争抢、都很可能在说填multiple；认不出或没见张合填?。"
+            "位置、嘴部动作和判断理由写在why，primary、other只写可见外观。与给定外观确实一致才原样照录；其他演员自由写外观。勿填剧情角色或猜目录编号。如果多人争抢、都很可能在说填multiple；认不出或没见张合填?。"
             "另一个也在张嘴填other，无则?。若整段从头放会明显重置手势、举物、出入或全身动作，replay_motion填visible_restart；只有原地口型可自然接续才填stationary_speech。why说明双方变化及重置。已知外观名："
             + compact(labels)
         )

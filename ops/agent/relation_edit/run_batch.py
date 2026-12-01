@@ -13,6 +13,78 @@ from preflight import check
 from run_case import production_code_sha
 
 
+def reconcile(batch):
+    """Refresh dispatch accounting from bound on-disk evidence, without provider access."""
+    with run_lock(batch / "dispatch"):
+        path = batch / "dispatch/results.json"
+        snapshot = read(path)
+        for row in snapshot["cases"]:
+            root = batch / row["id"]
+            with run_lock(root):
+                metrics = summarize(root)
+                outcome = metrics["outcome"]
+                final = outcome.get("final", {})
+                if not final.get("file"):
+                    continue
+                film = Path(final["file"])
+                episode = read(root / "episode.json")
+                pre = read(root / "preflight.json")
+                ref, clock = episode["reference"], episode["timing"]["clock"]
+                if (
+                    not film.is_file()
+                    or sha(film) != final["sha256"]
+                    or (
+                        ref != pre["reference_sha256"]
+                        or clock != pre["clock_sha256"]
+                        or episode["timing"]["audio"] != pre["audio_hash"]
+                    )
+                ):
+                    raise ValueError("冻结成片或源输入指纹不一致")
+                folder = f"{final['sha256'][:16]}-{ref[:12]}-cues-{clock[:12]}"
+                report = root / "independent-eval" / folder / "result.json"
+                if not report.exists():
+                    continue
+                result = read(report)
+                if (
+                    result["film_sha"] != final["sha256"]
+                    or result["reference_sha"] != ref
+                ):
+                    raise ValueError("评测与冻结作品不符")
+                verdict = result["verdict"]["status"]
+                previous = {
+                    key: row.get(key)
+                    for key in (
+                        "exit_code",
+                        "evaluation",
+                        "evaluation_status",
+                        "evaluation_result_sha256",
+                        "recovery_status",
+                    )
+                }
+                row.update(
+                    production=metrics["production"],
+                    evaluation=metrics["evaluation"],
+                    status=outcome.get("status"),
+                    quality_status=outcome.get("quality_status", "unverified"),
+                    autonomous_finish=outcome.get("autonomous_finish"),
+                    evaluation_status=verdict,
+                    evaluation_result_sha256=sha(report),
+                )
+                if outcome.get("human_review"):
+                    row["human_review"] = outcome["human_review"]
+                row["recovery_status"] = (
+                    "evaluated"
+                    if verdict in ("rated", "needs_review")
+                    and not metrics["evaluation"].get("unsettled")
+                    else "unresolved"
+                )
+                if previous != {key: row.get(key) for key in previous}:
+                    row.setdefault("prior_accounting", []).append(previous)
+                save(root / "metrics.json", metrics)
+        save(path, snapshot)
+        return snapshot
+
+
 def run(manifest, batch, films, limits, evaluate, experience):
     rows = read(manifest)
     films = films or list(rows)
@@ -105,6 +177,10 @@ def run(manifest, batch, films, limits, evaluate, experience):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    if len(sys.argv) == 3 and sys.argv[1] == "--reconcile":
+        reconcile(Path(sys.argv[2]))
+        raise SystemExit(0)
+    parser.epilog = "离线更新已恢复的评测账本：run_batch.py --reconcile BATCH"
     parser.add_argument("manifest", type=Path)
     parser.add_argument("batch", type=Path)
     parser.add_argument("--film", action="append")

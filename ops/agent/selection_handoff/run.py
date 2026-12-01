@@ -1,6 +1,6 @@
 from pathlib import Path
 import json, sys, os
-from handoff import check_list, reference_record, scene_fields
+from handoff import check_list, reference_record, scene_fields, scene_index_row, catalogue_pages
 from action_io import checked_json
 from concurrent.futures import ThreadPoolExecutor
 from media_tools import read, save, sha
@@ -45,13 +45,16 @@ intro = (
     "主要关系优先，无法取证写不确定。编号 s 开头的素材目录与参考内部场次是两个命名空间。参考工作记录 "
 )
 page_ids = sorted(catalog["scenes"])
-pages = [page_ids[i : i + 65] for i in range(0, len(page_ids), 65)]
+compact_index = os.environ.get("HANDOFF_GROUPS", "AB") == "B"
+pages = catalogue_pages(catalog["scenes"]) if compact_index else [page_ids[i : i + 65] for i in range(0, len(page_ids), 65)]
 
 
 def nominate(job):
     film, idx = job
     folder = root / film
-    rows = {k: scene_fields(catalog["scenes"][k]) for k in pages[idx]}
+    describe = scene_index_row if compact_index else scene_fields
+    rows = {k: describe(catalog["scenes"][k]) for k in pages[idx]}
+    max_picks = 4 if compact_index else 3
     q = (
         intro
         + compact(brief(film))
@@ -59,7 +62,12 @@ def nominate(job):
         + " 本页场景目录 "
         + compact(rows)
         + (
-            '。只从本页选1至3个。输出 JSON {"picks":[{"id":"素材场号","use":"可能承担哪段关系",'
+            (
+                "。本页选0至4个，允许空页。紧凑目录依次列演员、地点和两段动作摘录。优先可借原对白、反打、镜头重排表达主线的一组。场面或情绪不完全相同也可用。"
+                if compact_index
+                else "。只从本页选1至3个。"
+            )
+            + '输出 JSON {"picks":[{"id":"素材场号","use":"可能承担哪段关系",'
             '"evidence":"目录具体描写支持什么","gap":"还看不出来什么"}]}。每栏一句话，区分目录事实和拟用方法。'
         )
     )
@@ -85,7 +93,7 @@ def nominate(job):
     val = ask(
         f"{film}-page{idx}",
         q,
-        lambda o: check_list(o, rows, 3, ["use", "evidence", "gap"]),
+        lambda o: check_list(o, rows, max_picks, ["use", "evidence", "gap"], nmin=0 if compact_index else 1),
         repair_context=repair,
     )
     save(folder / f"page{idx}.json", val)
@@ -107,9 +115,18 @@ def branch(job):
         "。从中选择最有希望合用的1至4个场景。只按组合能否讲清主要互动和人物延续做判断；原场面可重配。"
         '输出 JSON {"picks":[{"id":"素材场号","use":"该场可怎样用","gap":"还要核实什么"}]}。'
     )
-    val = ask(
-        f"{film}-{grp}-scenes", q, lambda o: check_list(o, opts, 4, ["use", "gap"])
-    )
+    if not notes:
+        for artifact in ("scenes", "windows"):
+            save(
+                target / (artifact + ".json"),
+                {"picks": [], "gap": "已看所有目录页，未提名可组合的场景"},
+            )
+        save(target / "offered.json", [])
+        return
+    if compact_index and len(pages) == 1:
+        val = {"picks": notes}
+    else:
+        val = ask(f"{film}-{grp}-scenes", q, lambda o: check_list(o, opts, 4, ["use", "gap"]))
     save(target / "scenes.json", val)
     selected = {x["id"] for x in val["picks"]}
     windows = {
@@ -157,8 +174,9 @@ if __name__ == "__main__":
             "freeze_before_call": True,
             "allowed_model": "glm-5.3-flash",
             "limits": {
-                "page": 7,
-                "shortlist": 1,
+                "page": len(pages),
+                "compact_index": compact_index,
+                "shortlist": int(not (compact_index and len(pages) == 1)),
                 "windows": 1,
                 "max_attempts_per_step": 2,
                 "max_output_per_request": 2300,

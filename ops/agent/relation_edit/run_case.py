@@ -291,7 +291,15 @@ def run(manifest, film, batch, evaluate=False):
         if not slate.get("confirmed"):
             save(
                 root / "outcome.json",
-                {"status": "incomplete_selection", "gap": slate.get("gap")},
+                {
+                    "status": "incomplete_selection",
+                    "gap": slate.get("gap"),
+                    "quality_status": "incomplete",
+                    "stage_stops": {
+                        "selection": slate.get("stop", slate.get("status"))
+                    },
+                    "autonomous_finish": slate.get("stop") == "model",
+                },
             )
             save(root / "metrics.json", summarize(root))
             return
@@ -345,6 +353,12 @@ def run(manifest, film, batch, evaluate=False):
                 "narrative": story,
                 "status": final.get("stop", final.get("status")),
                 "model_status": final.get("status"),
+                "model_requested_status": {
+                    "edit": frozen.get("model_requested_status"),
+                    "speech": final.get("model_requested_status")
+                    if final is not frozen
+                    else None,
+                },
                 "first_cut": str(parent / "v0.mp4"),
             },
         )

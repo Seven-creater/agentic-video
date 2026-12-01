@@ -273,7 +273,7 @@ def test_partner_change_and_bound_search_are_not_conflated():
         window_search(windows, ["c"], "走", bindings=[{"role": "c", "actor_id": "?"}])[
             "total"
         ]
-        == 0
+        is None
     )
 
 
@@ -523,3 +523,76 @@ def test_qwen_invalid_media_fails_before_opening_ledger():
     gateway = object.__new__(Gateway)
     with pytest.raises(ValueError, match="未发出请求"):
         gateway.call("trial", "qwen", "review", [Path("a.mp4"), Path("b.mp4")])
+
+
+def test_source_identity_and_search_prerequisites_are_distinct():
+    from speaker_focus import observed_role
+    from cast_continuity import candidate_access
+
+    actors = {"lead": "C001 白色圆耳", "partner": "C002 蓝头饰"}
+    assert (
+        observed_role("白色圆耳（站在铁栏杆后，嘴部逐帧有张合变化，似在讲话）", actors)
+        == "lead"
+    )
+    assert observed_role("白色圆耳（站在蓝头饰旁边的另一位）", actors).startswith(
+        "unbound:"
+    )
+    receipt = candidate_access(
+        {"windows": {"a": {}, "b": {}}}, {"a": {}}, "add_windows"
+    )
+    assert receipt["already_available"] == ["a"]
+    assert receipt["inspection_example"]["args"] == {"ids": ["b"]}
+
+
+def test_read_batch_keeps_valid_sibling_and_original_call_ids(tmp_path):
+    import json
+    from action_io import fn, native_action
+    from omni_story.agent.tool_contract import call_receipts
+    from types import SimpleNamespace
+
+    schema = fn("browse_scene", "read", {"scene": {"type": "string", "enum": ["w"]}})
+    calls = [
+        {
+            "id": str(i),
+            "function": {
+                "name": "browse_scene",
+                "arguments": json.dumps({"scene": scene}),
+            },
+        }
+        for i, scene in enumerate(["w", "nonexistent"])
+    ]
+    gateway = SimpleNamespace(
+        root=tmp_path,
+        call=lambda *a, **kw: {"choices": [{"message": {"tool_calls": calls}}]},
+    )
+    name, jobs, msg = native_action(
+        gateway, "read", "", [schema], batch_reads=("browse_scene",)
+    )
+    assert name == "browse_scene_batch" and jobs["jobs"][0]["args"] == {"scene": "w"}
+    assert "error" in jobs["jobs"][1]
+    result = {"individual_results": {"0": {"frames": 42}, "1": {"executed": False}}}
+    assert [json.loads(v["content"]) for v in call_receipts(msg, result)[1:]] == [
+        {"frames": 42},
+        {"executed": False},
+    ]
+
+
+def test_experience_retrieval_uses_actual_edit_gap():
+    from omni_story.agent.experience import context
+
+    items = [
+        {
+            "ref": f"p{i}",
+            "revision": i,
+            "kind": "skill",
+            "track": "stable",
+            "stage": "dialogue",
+            "cues": [cue],
+            "steps": [{"tool": "look", "action": cue}],
+        }
+        for i, cue in enumerate(("动作重播", "换演员"))
+    ]
+    snap = {"track": "stable", "records": items}
+    assert context(snap, "dialogue", "同一个动作又从头放了一遍")["skill"]["ref"] == "p0"
+    assert context(snap, "dialogue", "人物不连续")["skill"]["ref"] == "p1"
+    assert "skill" not in context(snap, "dialogue", "人物在进门")

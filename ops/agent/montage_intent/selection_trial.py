@@ -96,6 +96,21 @@ def validate_bindings(roles, sources, allowed=(), required=(), proof=()):
         )
 
 
+def patch_bounds(args, total):
+    left = args["left"]
+    right = args.get("right")
+    if right is None:
+        lengths = [s.get("frames") for s in args["segments"]]
+        if not lengths or any(type(n) is not int or n <= 0 for n in lengths):
+            raise ValueError(
+                "省略right时每段需明确刀长；若末段自动贴合，请指定成片right"
+            )
+        right = left + sum(lengths)
+    if not 0 <= left < right <= total:
+        raise ValueError(f"成片范围 [{left},{right}) 超出 [0,{total})")
+    return left, right
+
+
 def local_segments(segments, left, right, sources):
     from media_tools import checked
 
@@ -235,6 +250,19 @@ def edit_from_endpoints(rows, total, sources):
             pos = None
             continue
         end, start, source = row.get("end"), row.get("start"), row.get("source")
+        if "source_end" in row:
+            if (
+                "frames" in row
+                or "end" in row
+                or type(start) is not int
+                or type(row["source_end"]) is not int
+                or row["source_end"] <= start
+            ):
+                errors.append(
+                    {"row": index, "error": "source_end 必须是独立的源止帧，大于源起帧"}
+                )
+            elif pos is not None:
+                end = pos + row["source_end"] - start
         if "frames" in row:
             if "end" in row or type(row["frames"]) is not int or row["frames"] <= 0:
                 errors.append({"row":index, "error":"use positive frames or absolute end, never both"})

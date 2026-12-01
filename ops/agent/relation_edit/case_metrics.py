@@ -36,9 +36,21 @@ def summarize(root):
         if not reply.get("choices"):
             target["provider_failures"] += 1
         for choice in reply.get("choices", []):
-            target["tool_proposals"] += len(choice["message"].get("tool_calls") or [])
+            calls = choice["message"].get("tool_calls") or []
+            target["tool_proposals"] += len(calls)
+            for call in calls:
+                if call["function"]["name"] in (
+                    "finish",
+                    "finish_dialogue",
+                    "finish_without_pool",
+                ):
+                    target["stop_proposals"] += 1
+                    if reqfile.with_name("rejected.json").exists() and not suffix:
+                        target["rejected_stop_proposals"] += 1
         if reqfile.with_name("rejected.json").exists() and not suffix:
             target["validation_rejections"] += 1
+            has_tools = bool(req.get("tools"))
+            target["rejected_native_responses" if has_tools else "rejected_observations"] += 1
     events = []
     pre = read(root / "preflight.json") if (root / "preflight.json").is_file() else {}
     seconds = pre.get("frames", 0) / 30
@@ -58,14 +70,122 @@ def summarize(root):
             events.extend(
                 record if isinstance(record, list) else record.get("events", [])
             )
+    # A proposal, a native action and an accepted observation have different denominators.
+    search_queries = []
+    children = Counter()
+    library_access = Counter()
+    shown_refs = Counter()
+    for e in events:
+        args = e.get("args", {})
+        result = e.get("result", e.get("receipt", {}))
+        individual = result.get("individual_results", {})
+        if e["tool"] in (
+            "search_windows",
+            "reopen_library",
+            "browse_scene",
+            "inspect_dialogue_window",
+            "add_windows",
+            "inspect_windows",
+        ):
+            if result.get("executed") is not False:
+                library_access[e["tool"]] += 1
+        if e["tool"] in (
+            "parallel_search",
+            "browse_scene_batch",
+            "inspect_dialogue_window_batch",
+        ):
+            kind = (
+                "search_windows"
+                if e["tool"] == "parallel_search"
+                else e["tool"].removesuffix("_batch")
+            )
+            library_access[kind] += sum(
+                r.get("executed") is not False for r in individual.values()
+            )
+        for r in individual.values():
+            children[
+                "rejected_or_failed"
+                if r.get("executed") is False
+                else "partial"
+                if r.get("observed", {}).get("partial")
+                else "returned"
+            ] += 1
+        jobs = (
+            [(args, result)]
+            if e["tool"] == "search_windows"
+            else [
+                (q["args"], individual.get(q["id"], {}))
+                for q in args.get("queries", [])
+                if "args" in q
+            ]
+            if e["tool"] == "parallel_search"
+            else []
+        )
+        for q, r in jobs:
+            search_queries.append(
+                {
+                    "query": q,
+                    "status": r.get("status"),
+                    "strict_search_executed": r.get("strict_search_executed"),
+                    "offered": sorted(
+                        r.get("windows", {}).keys()
+                        | r.get("suggested_windows", {}).keys()
+                    ),
+                }
+            )
+        shown_refs.update(result.get("shown_experience", []))
+    outcome = (
+        read(root / "outcome.json")
+        if (root / "outcome.json").is_file()
+        else {"status": "unfinished"}
+    )
+    timeline = None
+    for path in [
+        root / "speech/dialogue-state.json",
+        root / "edit/B/state.json",
+        root / "B/state.json",
+    ]:
+        if path.exists():
+            state = read(path)
+            if state.get("cuts") is not None:
+                timeline = {row["source"] for row in state["cuts"]}
+                break
+    for query in search_queries:
+        query["in_last_timeline"] = (
+            sorted(timeline.intersection(query["offered"]))
+            if timeline is not None
+            else None
+        )
+    review_file = root / "human-review.json"
+    if review_file.exists():
+        review = read(review_file)
+        if outcome.get("final", {}).get("sha256") == review.get(
+            "film_sha"
+        ) and review.get("film_sha"):
+            outcome["human_review"] = review
     noops = [e for e in events if e.get("result", {}).get("changed_frames") == 0]
     return {
         **{k: dict(v) for k, v in counts.items()},
         "audio_seconds": seconds or None,
         "cohort": pre.get("cohort", "unclassified"),
         "actions": dict(Counter(e["tool"] for e in events)),
+        "search_queries": search_queries,
+        "library_access": dict(library_access),
+        "read_children": dict(children),
+        "shown_refs": dict(shown_refs),
         "zero_frame_edits": len(noops),
         "explicit_rechecks": sum(e["tool"].startswith("recheck") for e in events),
+        "executed_cited_refs": sorted(
+            {
+                ref
+                for e in events
+                if e["tool"] != "rejected"
+                and e.get("result", e.get("receipt", {})).get("executed") is not False
+                for ref in e.get("result", e.get("receipt", {})).get(
+                    "cited_experience", e.get("args", {}).get("experience_refs", [])
+                )
+            }
+        ),
         "cited_refs": [
             r
             for e in events
@@ -73,9 +193,7 @@ def summarize(root):
                 "cited_experience", e.get("args", {}).get("experience_refs", [])
             )
         ],
-        "outcome": read(root / "outcome.json")
-        if (root / "outcome.json").exists()
-        else {"status": "unfinished"},
+        "outcome": outcome,
     }
 
 

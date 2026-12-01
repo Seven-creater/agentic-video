@@ -26,7 +26,7 @@ STRUCT = (
     "分别判断真人外观是否可证、故事上谁承接谁。换装、遮脸或替身B-roll仍可能承接之前主角的行动；"
     "若前段准备、后段实施，说明可观察的动作衔接，再决定是否共用叙事ID。确实换搭档的两个人要分开。勿以认不出脸直接断定换了剧情人物。"
     "scenes 每项含 id、a、b、mode（dialogue/narration/visual/mixed/unknown）、kind（main/insert/other）、people（角色id数组）、"
-    "goal（观众应看懂什么）、evidence（可复看依据）、flex（可由配音或替代画面承担的细节）。"
+    "goal（观众要看懂的关系、事件或变化，用一句话，不写镜头清单）、evidence（参考片具体怎么演，仅作原片依据）、flex（原声能承担什么，哪些动作、表情、道具可用其他画面代演）。若某个物件本身决定观众能否理解交易或行为，再把它的功能写入goal。"
     "按原参考逐场注明 mode 为 dialogue、narration、visual 或 mixed；画面没有发言时 turns 可为空，没有人物时 cast 可为空。同地、同一组人物的连续对话请归同一叙事场，逐句归属写进turns；正反打本身不是换场。场次与角色id及引用请统一用非空字符串。主要对话对象变化应能读出，插镜单列，场次数自定。turns 每项含 a、b、scene（场次id）、"
     "text、mode（dialogue或narration或unknown；字幕本身不能确定画内说者）、speaker、listener（角色id或?）、evidence（归属依据或为何未知）。按主要发言顺序写，"
     "长片可合并同一人的连续话，保住关键问答和转折。秒数用数字。不要求每句拍说者。"

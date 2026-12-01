@@ -48,6 +48,15 @@ def validate(row):
         return
     kind = row['kind']
     if kind == 'skill':
+        if "cues" in row and (
+            not isinstance(row["cues"], list)
+            or not 1 <= len(row["cues"]) <= 16
+            or any(
+                not isinstance(c, str) or not 0 < len(c.strip()) <= 40
+                for c in row["cues"]
+            )
+        ):
+            raise ValueError('Skill 的适用线索无效')
         steps = row.get('steps')
         if (
             row.get('track') not in ('stable', 'candidate')
@@ -154,6 +163,29 @@ def snapshot(store, library_sha, memory=True, track='stable'):
     return {'memory': memory, 'track': track, 'records': rows, 'sha256': digest(rows)}
 
 
+# Small, inspectable vocabulary for recurrent editing faults. Literal cues remain valid.
+_EDIT_CUES = (
+    ("动作重播", "动作重复", "明显重播", "重播复用", "动作从头", "同一个动作又从头", "visible_restart"),
+    ("说者不清", "谁在说", "说话人不清", "说者归属", "说者不明"),
+    ("换演员", "人物不连续", "演员不一致", "角色断裂"),
+    ("素材不足", "确实缺画面", "素材缺口"),
+)
+
+
+def cue_score(cues, goal):
+    return sum(
+        bool(
+            cue in goal
+            or any(
+                any(term in cue for term in group)
+                and any(term in goal for term in group)
+                for group in _EDIT_CUES
+            )
+        )
+        for cue in cues
+    )
+
+
 def context(snap, stage, goal):
     cases = []
     skills = []
@@ -161,17 +193,20 @@ def context(snap, stage, goal):
         if row['stage'] != stage:
             continue
         if row['kind'] == 'case':
-            score = sum(c in goal for c in row['cues'])
+            score = cue_score(row['cues'], goal)
             if score:
                 cases.append(
                     (score, row['revision'], {'ref': row['ref'], 'text': row['text']})
                 )
         if row['kind'] == 'skill':
-            skills.append((row['track'] == snap['track'], row['revision'], row))
+            cues = row.get("cues", [])
+            score = cue_score(cues, goal)
+            if score or not cues:
+                skills.append((score, row['track'] == snap['track'], row['revision'], row))
     cases.sort(key=lambda item: (item[0], item[1], item[2]['ref']), reverse=True)
     result = {'cases': [case for _, _, case in cases[:2]]}
     if skills:
-        rule = max(skills)[2]
+        rule = max(skills, key=lambda value: value[:3])[3]
         result['skill'] = {'ref': rule['ref'], 'steps': rule['steps']}
     return result
 

@@ -69,18 +69,20 @@ def pinned():
     return bundle["snapshot"]
 
 
-def experience_packet(stage, reference, windows):
+def experience_packet(stage, reference, windows, signals=()):
     snap = pinned()
     if snap is None:
         return {}
     goal = json.dumps(narrative(reference), ensure_ascii=False)
-    info = context(snap, stage, goal)
+    info = context(snap, stage, goal + " " + " ".join(signals))
     facts = {k: hits for k, row in windows.items() if (hits := shot_facts(snap, row))}
     return {"snapshot": snap["sha256"], **info, "source_facts": facts}
 
 
 def decision_experience(packet, schemas):
     """Make references optional and limit procedural steps to tools available on this turn."""
+    for schema in schemas:
+        schema["function"]["parameters"]["properties"].pop("experience_refs", None)
     if not packet:
         return {}
     names = {s["function"]["name"] for s in schemas}
@@ -129,6 +131,16 @@ def decision_experience(packet, schemas):
                 "description": "可选，只列出实际用来做本次决定的经验编号",
             }
     return info
+
+
+def shown_refs(packet):
+    refs = [r["ref"] for r in packet.get("cases", [])]
+    if packet.get("skill"):
+        refs.append(packet["skill"]["ref"])
+    return sorted(
+        set(refs)
+        | {f["ref"] for facts in packet.get("source_facts", {}).values() for f in facts}
+    )
 
 
 def used_facts(packet, cuts):

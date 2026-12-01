@@ -2,9 +2,9 @@
 
 from pathlib import Path
 
-from action_io import fn
+from action_io import fn, search_gap_fields
 from media_tools import read, save, sha
-from speaker_focus import focus_read
+from speaker_focus import focus_read, bind_observations
 from speech_evidence import scan_window
 
 
@@ -14,6 +14,7 @@ def tools_for_search(hits):
         "按目标演员的目录标签和当前画面的缺口搜全库。只需要外观时可用关键词。",
         {
             "actors": {"type": "array", "items": {"type": "string"}},
+            **search_gap_fields(),
             "query": {"type": "string"},
             "offset": {"type": "integer", "minimum": 0},
         },
@@ -48,6 +49,7 @@ def inspect_hit(gateway, evidence, key, actors):
         info = read(file)
         if sha(Path(info["asset"]["path"])) != info["asset_sha"]:
             raise ValueError("补搜源窗指纹改变")
+        bind_observations(info["looks"], actors)
         return info
     asset = load_assets([key])[key]
     view = scan_window(key, asset, dest, actors, gateway)

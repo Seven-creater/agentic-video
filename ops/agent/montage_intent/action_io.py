@@ -36,6 +36,8 @@ def checked_json(
         except (ValueError, KeyError, TypeError) as error:
             raw = choice["message"].get("content") or ""
             feedback = "\n未执行。上次草稿 " + raw + "\n错误 " + str(error)
+            if choice.get("finish_reason") == "length":
+                feedback = "\n上次输出截断，未发表。各项依据请只写一句，限于请求的区间与字段。"
             if repair_context and isinstance(error, Rejected):
                 scoped = repair_context(value, error)
                 if scoped:
@@ -51,7 +53,7 @@ def checked_json(
     raise ValueError(key + feedback[-650:])
 
 
-def fn(name, description, properties):
+def fn(name, description, properties, optional=()):
     return {
         "type": "function",
         "function": {
@@ -60,9 +62,23 @@ def fn(name, description, properties):
             "parameters": {
                 "type": "object",
                 "properties": properties,
-                "required": list(properties),
+                "required": [key for key in properties if key not in optional],
                 "additionalProperties": False,
             },
+        },
+    }
+
+
+def search_gap_fields():
+    text = {"type": "string", "minLength": 1}
+    return {
+        "pool_gap": {
+            **text,
+            "description": "观众还看不懂哪段人物关系、动作含义或说话归属；缺同款表情道具本身不足以补搜",
+        },
+        "pool_alternative": {
+            **text,
+            "description": "用哪段现有画面配原声、重排、反打或换入点，观众仍会误解什么？无候选可直说",
         },
     }
 
@@ -103,6 +119,8 @@ def native_action(
     batch_inspections=False,
     batch_searches=False,
     batch_reviews=False,
+    batch_reads=(),
+    rejected_hint=None,
     split_observation=None,
     text_only_repairs=False,
     grow_truncated_output=False,
@@ -175,6 +193,30 @@ def native_action(
         try:
             calls = msg.get("tool_calls") or []
             kinds = {c["function"]["name"] for c in calls}
+            read_batches = {tool: (tool + "_batch", "jobs") for tool in batch_reads}
+            if batch_inspections:
+                read_batches["inspect_source"] = ("inspect_sources", "inspections")
+            if batch_searches:
+                read_batches["search_windows"] = ("parallel_search", "queries")
+            if batch_reviews:
+                read_batches["look_current"] = ("look_ranges", "reads")
+            if len(calls) > 1 and len(kinds) == 1 and kinds <= read_batches.keys():
+                if len({call["id"] for call in calls}) != len(calls):
+                    raise ValueError("重复调用编号")
+                jobs = []
+                for call in calls:
+                    try:
+                        name, args = parse_call(
+                            {**choice, "message": {**msg, "tool_calls": [call]}},
+                            offered,
+                        )
+                        if verify:
+                            verify(name, args)
+                        jobs.append({"id": call["id"], "args": args})
+                    except (KeyError, TypeError, ValueError) as exc:
+                        jobs.append({"id": call["id"], "error": str(exc)})
+                batch_name, field = read_batches[next(iter(kinds))]
+                return batch_name, {field: jobs}, msg
             if len(calls) > 1 and split_observation and kinds == {split_observation}:
                 # Read-only image fields can arrive as separate proposals. Preserve original
                 # call IDs and validate the whole record before publishing any observation.
@@ -223,23 +265,6 @@ def native_action(
                 if verify:
                     verify(name, args)
                 return name, args, msg
-            if len(calls) > 1 and (
-                (batch_inspections and kinds == {"inspect_source"})
-                or (batch_searches and kinds == {"search_windows"})
-                or (batch_reviews and kinds == {"look_current"})
-            ):
-                inspections = []
-                for call in calls:
-                    single = {**choice, "message": {**msg, "tool_calls": [call]}}
-                    name, args = parse_call(single, offered)
-                    if verify:
-                        verify(name, args)
-                    inspections.append({"id": call["id"], "args": args})
-                if kinds == {"look_current"}:
-                    return "look_ranges", {"reads": inspections}, msg
-                if kinds == {"search_windows"}:
-                    return "parallel_search", {"queries": inspections}, msg
-                return "inspect_sources", {"inspections": inspections}, msg
             name, args = parse_call(choice, offered)
             if name == "set_source_start":
                 if args["revision"] != revision:
@@ -253,7 +278,20 @@ def native_action(
                         {
                             "row": c["row"],
                             "replace_with": [
-                                {**row, "source": c["source"], "start": c["start"]}
+                                {
+                                    **row,
+                                    "source": c["source"],
+                                    "start": c["start"],
+                                    **(
+                                        {
+                                            "source_end": c["start"]
+                                            + row["source_end"]
+                                            - row["start"]
+                                        }
+                                        if "source_end" in row
+                                        else {}
+                                    ),
+                                }
                             ],
                         }
                     )
@@ -282,6 +320,10 @@ def native_action(
                 "draft": draft,
                 "finish_reason": choice.get("finish_reason"),
             }
+            if rejected_hint:
+                hint = rejected_hint(msg)
+                if hint:
+                    receipt["prerequisite"] = hint
             at_cap = answer.get("usage", {}).get("completion_tokens", 0) >= next_limit
             if grow_truncated_output and (choice.get("finish_reason") == "length" or (at_cap and isinstance(error, json.JSONDecodeError))):
                 receipt["output_truncated"] = True

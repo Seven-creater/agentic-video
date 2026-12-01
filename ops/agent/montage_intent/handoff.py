@@ -64,6 +64,43 @@ def gap_scope(args, reference_scenes=()):
     }
 
 
+def scene_index_row(scene):
+    data = scene_fields(scene)
+    fields = data["fields"]
+    place = str(fields.get("地点", ""))[:22]
+    action = str(fields.get("内容") or fields.get("原描述") or scene[1])
+    # Sample the beginning and later action. The full scene remains addressable.
+    return [
+        data["people"],
+        place,
+        action[:30],
+        action[len(action) // 2 : len(action) // 2 + 24],
+    ]
+
+
+def catalogue_pages(scenes, max_bytes=140000):
+    import json
+
+    pages, current, size = [], [], 0
+    for key in sorted(scenes):
+        length = (
+            len(
+                json.dumps(
+                    [key, scene_index_row(scenes[key])], ensure_ascii=False
+                ).encode()
+            )
+            + 2
+        )
+        if current and size + length > max_bytes:
+            pages.append(current)
+            current, size = [], 0
+        current.append(key)
+        size += length
+    if current:
+        pages.append(current)
+    return pages
+
+
 def retrieve(scenes, query, previous=(), requested=(), limit=30):
     def grams(s):
         return set(re.findall(r"(?=([\u3400-\u9fff]{2}))", s))

@@ -503,6 +503,48 @@ def test_review_window_uses_local_evidence_and_records_absolute_coordinates(
     ]
     assert module.remaining([[75, 80]], [result], 2) == [1]
     assert module.remaining([[75, 80]], [{**result, "out": [75, 80]}], 2) == [1]
+    cues2 = [[74, 76], [76, 78]]
+
+    def respond(payload):
+        def ask_part(tag, msg, media, limit, validate):
+            assert validate(payload)
+            return payload
+
+        return ask_part
+
+    row = {"who": "hat", "evidence": "mouth opens", "out": [0, 2], "n": 1}
+    first = module.read_window(
+        tmp_path,
+        2,
+        {},
+        cues2,
+        74,
+        78,
+        False,
+        respond({"lines": [row, dict(row, n=2, out=[74, 78])]}),
+        "partial",
+    )
+    assert first["observed"]["partial"] and [
+        x["n"] for x in first["observed"]["lines"]
+    ] == [1]
+    assert module.remaining(cues2, [first], 2) == [2]
+    supplement = module.read_window(
+        tmp_path,
+        2,
+        {},
+        cues2,
+        74,
+        78,
+        False,
+        respond({"lines": [dict(row, n=2, out=[2, 4])]}),
+        "supplement",
+        prior=first["observed"],
+    )
+    assert (
+        not supplement["observed"]["partial"]
+        and module.remaining(cues2, [supplement], 2) == []
+    )
+
     state = {
         "version": 2,
         "reviews": [result],
@@ -536,3 +578,27 @@ def test_review_window_uses_local_evidence_and_records_absolute_coordinates(
     assert inherited[0]["original_media"]["out"] == [0, 100]
     assert inherited[0]["source_ranges"][0]["source_end"] == 55
     assert "issues" not in inherited[0]["observed"]
+
+
+def test_timeline_distinguishes_source_out_and_inferred_patch_extent():
+    from selection_trial import edit_from_endpoints, patch_bounds, local_segments
+
+    pool = {"clip": {"frames": 258}}
+    explicit = [
+        {"source": "clip", "start": 32, "source_end": 96},
+        {"source": "clip", "start": 100, "frames": 36},
+    ]
+    rows = edit_from_endpoints(explicit, 100, pool)
+    assert [r["frames"] for r in rows] == [64, 36]
+    with pytest.raises(ValueError):
+        edit_from_endpoints([{**explicit[0], "end": 64}], 64, pool)
+    patch = {"left": 460, "segments": [{"source": "clip", "start": 96, "frames": 162}]}
+    bounds = patch_bounds(patch, 646)
+    assert (
+        bounds == (460, 622)
+        and local_segments(patch["segments"], *bounds, pool) == patch["segments"]
+    )
+    with pytest.raises(ValueError):
+        patch_bounds({"left": 460, "segments": [{"source": "clip", "start": 96}]}, 646)
+    with pytest.raises(ValueError):
+        patch_bounds({**patch, "left": 600}, 646)

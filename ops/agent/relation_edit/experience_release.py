@@ -74,6 +74,13 @@ def compare_case(root, packet):
         or log["explicit_rechecks"]
     ):
         raise ValueError("trial unresolved or manually reopened")
+    candidates = {
+        r["ref"]
+        for r in read(packet)["snapshot"]["records"]
+        if r.get("track") == "candidate"
+    }
+    if candidates and not candidates.intersection(log["executed_cited_refs"]):
+        raise ValueError("candidate Skill 未被模型在实际动作中引用")
     score = {i["dimension"]: i["status"] for i in report["verdict"]["items"]}
     status = (
         log["outcome"].get("model_status")
@@ -137,7 +144,13 @@ def qualify(a, b, base_packet, trial_packet, pairs):
                 "regressed": regression or (good(stop_a) and not good(stop_b)),
             }
         )
-    cheaper = sum(o["tokens"][1] - o["tokens"][0] for o in outcomes) < 0
+    quality_floor = all(
+        o["stops"][1] == "complete"
+        and o["candidate"].get("story") == "pass"
+        and all(v in ("pass", "na") for v in o["candidate"].values())
+        for o in outcomes
+    )
+    cheaper = all(ta > 0 and tb <= ta * 0.95 for ta, tb in (o["tokens"] for o in outcomes))
     better = any(
         any(
             o["candidate"][k] == "pass" and o["baseline"][k] == "fail"
@@ -148,7 +161,7 @@ def qualify(a, b, base_packet, trial_packet, pairs):
     passed = (
         len(seen) >= 2
         and all(not o["regressed"] for o in outcomes)
-        and (cheaper or better)
+        and quality_floor and (cheaper or better)
     )
     return row, {
         "qualified": passed,

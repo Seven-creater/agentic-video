@@ -16,7 +16,7 @@ INSTRUCTION = (
     '你维护动画剪辑 Agent。形成两个待盲测的候选 Skill，一个给定主场(scene)，一个给选对白段(dialogue)。'
     '每个包含2到3步，每步是可调用工具 search、scene、audition 或 decide 之一和一句简短指令。'
     'audition 可查看最多三个实际连续取段的无声拼接；decide 保存选择、依据与缺口。'
-    '只输出 JSON {"scene":[{"tool":"search","action":"..."}],"dialogue":[...]}。'
+    '只输出 JSON，各阶段包含稳定的通用过程名 name（小写英文）、适用线索和步骤，如 {"scene":{"name":"cover-cast","cues":["素材不足"],"steps":[{"tool":"search","action":"..."}]},"dialogue":{"cues":[...],"steps":[...]}}。'
     '必须泛化到其他题材，不写具体角色、片名、素材编号或绝对优先的镜头。以下是训练反馈与实测：'
 )
 
@@ -27,12 +27,19 @@ def candidate_rows(answer):
     records = []
     for stage in STAGES:
         row = {
-            'id': f'procedure.{stage}',
-            'kind': 'skill',
-            'stage': stage,
-            'track': 'candidate',
-            'steps': answer[stage],
+            "id": f"procedure.{stage}",
+            "kind": "skill",
+            "stage": stage,
+            "track": "candidate",
+            "steps": answer[stage]
+            if isinstance(answer[stage], list)
+            else answer[stage]["steps"],
         }
+        if isinstance(answer[stage], dict):
+            name = answer[stage].get("name")
+            if name:
+                row["id"] = f"procedure.{stage}.{name}"
+            row['cues'] = answer[stage]['cues']
         validate(row)
         records.append(row)
     return records

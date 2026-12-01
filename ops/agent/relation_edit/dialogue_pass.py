@@ -41,6 +41,7 @@ from task_context import (
     pinned,
     decision_experience,
     used_facts,
+    shown_refs,
 )
 
 
@@ -81,6 +82,17 @@ def dialogue_gaps(scores, focus, witnesses, line_reviews=()):
         ):
             pending.append(n)
     return pending
+
+
+def dialogue_stop(requested, gaps, replay_checks):
+    # A stop is an action. Its evidence grade remains independent of the author's assessment.
+    return {
+        "stop": "model",
+        "status": "incomplete" if gaps or replay_checks else requested,
+        "model_requested_status": requested,
+        "pending": gaps,
+        "pending_replay": replay_checks,
+    }
 
 
 def apply_lines(parent, lines, actions, slots, pool, total):
@@ -353,7 +365,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
         )
         if open_library:
             from dialogue_library import incorporate, inspect_hit, tools_for_search
-            from cast_continuity import window_search
+            from cast_continuity import window_search, candidate_access
 
             for key in now.get("supplements", []):
                 incorporate(
@@ -443,6 +455,12 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     "dialogue",
                     common["reference"],
                     {k: catalog["windows"][k] for k in pool},
+                    (
+                        ["说者归属"]
+                        if any(not s["clear"] or s["conflict"] for s in focus)
+                        else []
+                    )
+                    + (["动作重播"] if repeated_source_ranges(now["cuts"]) else []),
                 )
                 if snap is not None
                 else {}
@@ -473,19 +491,6 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             ]
 
             def validate(name, args):
-                gaps = dialogue_gaps(scores, focus, witnesses, current_line_reviews)
-                if (
-                    name == "finish_dialogue"
-                    and args["status"] == "complete"
-                    and replay_checks
-                ):
-                    raise ValueError(
-                        f"实际重复的源区间涉及句 {replay_checks}，需要本版连续播放观察或带缺口停止"
-                    )
-                if name == "finish_dialogue" and args["status"] == "complete" and gaps:
-                    raise ValueError(
-                        f"句 {gaps} 的全画面说者与源嘴部证据未闭合；可选择带缺口停止，或自主复看、调整、补搜"
-                    )
                 if name == "edit_dialogue_lines":
                     apply_lines(
                         now["cuts"], lines, args["edits"], slot_map, pool, total
@@ -587,7 +592,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                         }
                         if open_library
                         else {},
-                        "素材范围": "开放全库。已有段不足时可补搜，再核实源窗。"
+                        "素材范围": "先用已选画面。允许原声重塑友好或中性的表情，可换入点、反打、重排或复用自然说话。场景、角色或说话关系仍无法成立时才值得补搜，写清池内缺口。"
                         if open_library
                         else "本次实验固定素材池",
                         "剩余额度": {
@@ -601,6 +606,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                         "本片检索记录": [
                             {
                                 "args": e["args"],
+                                "搜索状态": e["result"].get("status"),
                                 "命中数": e["result"].get("total"),
                                 "已入池": sorted(
                                     set(e["result"].get("windows", {})) & set(pool)
@@ -628,7 +634,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                             for l in scores
                         ],
                         "时钟不确定": clock.get("uncertain"),
-                        "最近回执": [e["result"] for e in now["events"][-2:]],
+                        "近期行动": [e["tool"] for e in now["events"][-4:]],
                     }
                 )
             )
@@ -655,6 +661,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     text_only_repairs=True,
                     limit=3000,
                     history=now["history"],
+                    batch_reads=("inspect_dialogue_window",),
                 )
             except BudgetExceeded as exc:
                 now.update(frozen=True, stop="budget", reason=str(exc))
@@ -674,6 +681,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     args["offset"],
                     bindings=state["cast"],
                 )
+                candidate_access(receipt, pool, "inspect_dialogue_window")
                 found = set(receipt["windows"]) | set(
                     receipt.get("suggested_windows", {})
                 )
@@ -685,30 +693,50 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     remaining_steps=now.get("step_limit", 8) - i - 1,
                 )
                 now["search_hits"] = sorted(previous | found)
-            elif name == "inspect_dialogue_window":
-                key = args["id"]
-                if key in pool:
-                    receipt = {
-                        "source": key,
-                        "cached": True,
-                        "slots": [k for k, s in slot_map.items() if s["source"] == key],
-                    }
-                else:
-                    try:
-                        info = inspect_hit(gw, evidence, key, actors)
-                        incorporate(info, pool, observed, slot_map, looks)
-                        now.setdefault("supplements", []).append(key)
-                        save(inputs / "sources.json", pool)
-                        save(folder / "speech-slots.json", slot_map)
-                        save(evidence / "whole-shot-attribution.json", looks)
+            elif name in ("inspect_dialogue_window", "inspect_dialogue_window_batch"):
+
+                def inspect_one(key):
+                    if key in pool:
                         receipt = {
                             "source": key,
-                            "slots": list(info["slots"]),
-                            "observed": info["looks"],
-                            "source_sha": info["asset_sha"],
+                            "cached": True,
+                            "slots": [
+                                k for k, s in slot_map.items() if s["source"] == key
+                            ],
                         }
-                    except (BudgetExceeded, ValueError) as e:
-                        receipt = {"executed": False, "error": str(e), "source": key}
+                    else:
+                        try:
+                            info = inspect_hit(gw, evidence, key, actors)
+                            incorporate(info, pool, observed, slot_map, looks)
+                            now.setdefault("supplements", []).append(key)
+                            save(inputs / "sources.json", pool)
+                            save(folder / "speech-slots.json", slot_map)
+                            save(evidence / "whole-shot-attribution.json", looks)
+                            receipt = {
+                                "source": key,
+                                "slots": list(info["slots"]),
+                                "observed": info["looks"],
+                                "source_sha": info["asset_sha"],
+                            }
+                        except (BudgetExceeded, ValueError) as e:
+                            receipt = {
+                                "executed": False,
+                                "error": str(e),
+                                "source": key,
+                            }
+                    return receipt
+
+                if name.endswith("_batch"):
+                    receipt = {
+                        "individual_results": {
+                            job["id"]: {"executed": False, "error": job["error"]}
+                            if "error" in job
+                            else inspect_one(job["args"]["id"])
+                            for job in args["jobs"]
+                        }
+                    }
+                else:
+                    receipt = inspect_one(args["id"])
             elif name == "review_dialogue_line":
                 n = args["line"]
                 a, b = lines[n - 1]["out"]
@@ -754,10 +782,12 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 except BudgetExceeded as e:
                     receipt = {"executed": False, "error": str(e), "version": version}
             elif name == "finish_dialogue":
-                now.update(stop="model", status=args["status"], reason=args["reason"])
+                gaps = dialogue_gaps(scores, focus, witnesses, current_line_reviews)
+                stop = dialogue_stop(args["status"], gaps, replay_checks)
+                now.update(**stop, reason=args["reason"])
                 receipt = {
+                    **stop,
                     "version": version,
-                    "status": args["status"],
                     "reason": args["reason"],
                     "file_sha": sha(film),
                 }
@@ -796,7 +826,11 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     save(folder / f"v{version + 1}.json", {"cuts": cuts, **receipt})
                 else:
                     receipt["reason"] = "逐帧相同，已复用当前版；可直接结束或换其他段"
-            receipt["cited_experience"] = args.get("experience_refs", [])
+            receipt["shown_experience"] = shown_refs(available_experience)
+            refs = list(args.get("experience_refs", []))
+            for job in args.get("jobs", []):
+                refs.extend(job.get("args", {}).get("experience_refs", []))
+            receipt["cited_experience"] = sorted(set(refs))
             if transfer:
                 receipt["source_fact_frames"] = used_facts(transfer, now["cuts"])
             now["events"].append(
@@ -850,6 +884,8 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 "stop": now.get("stop", "model"),
                 "attribution": final_focus,
                 "status": now.get("status", "incomplete"),
+                "model_requested_status": now.get("model_requested_status"),
+                "pending_replay_at_stop": now.get("pending_replay"),
                 "reason": now.get("reason"),
                 "render_evidence": stop_observations(
                     final_scores, final_focus, now.get("reason"), total

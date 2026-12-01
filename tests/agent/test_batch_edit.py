@@ -246,6 +246,13 @@ def test_release_uses_heldout_pairs_and_preserves_negative(tmp_path, monkeypatch
     with pytest.raises(ValueError):
         qualify(a, b, base, trial, [("donor-base", "donor-up")])
 
+    def failed(root, packet):
+        manifest, _, _, _ = case(root, packet)
+        return manifest, {"story": "fail"}, 100 if packet == base else 99, "incomplete"
+
+    monkeypatch.setattr(release, "compare_case", failed)
+    assert not qualify(a, b, base, trial, [("a-base", "a-up"), ("b-base", "b-up")])[1]["qualified"]
+
 
 def test_numeric_ids_preserve_ownership_without_accepting_missing_cast():
     from reference_understanding import normalize_record
@@ -301,7 +308,7 @@ def test_ref_queries_can_cite_experience_and_offer_catalog_labels():
     q2 = {**q, "actors": ["C1"]}
     rows = [{"id": "a", "args": q}, {"id": "b", "args": q2}]
     hits = parallel_search(windows, rows)["individual_results"]
-    assert hits["a"]["total"] == 0 and hits["a"]["available_labels_in_suggestions"] == [
+    assert hits["a"]["total"] is None and hits["a"]["available_labels_in_suggestions"] == [
         "C1"
     ]
     assert hits["b"]["total"] == 1
