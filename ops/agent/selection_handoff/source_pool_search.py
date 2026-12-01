@@ -258,4 +258,25 @@ if __name__=="__main__":
     for key in ("folder","catalog","reference"):parser.add_argument(key,type=Path)
     parser.add_argument("--memory",type=Path)
     cli=parser.parse_args()
-    run(cli.folder,cli.catalog,cli.reference,cli.memory)
+    if cli.reference.suffix.lower()==".mp4":
+        if cli.memory:
+            parser.error("连续对话核验使用原片观察，当前入口不能载入旧版素材记忆")
+        from reference_scene_needs import needs
+        from adapt_scene_brief import project
+        from full_scene_read import run as read_library
+        from audition_dialogue import run as audition
+        from compare_source_evidence import run as compare
+        with run_lock(cli.folder):
+            contract_path=cli.folder/"dialogue-proof-inputs.json"
+            inputs={"catalog_sha":sha(cli.catalog),"reference_sha":sha(cli.reference)}
+            if contract_path.exists() and read(contract_path)!=inputs:
+                raise ValueError("目录或参考已改变，请使用独立运行目录")
+            save(contract_path,inputs)
+            cat=Catalog(read(cli.catalog))
+            if not (cli.folder/"reference.json").is_file():needs(cli.folder,cli.reference)
+            if not (cli.folder/"reference-transfer.json").is_file():project(cli.folder)
+            if not (cli.folder/"full-catalog-read.json").is_file():read_library(cli.folder,cat)
+            audition(cli.folder,cat)
+            if not (cli.folder/"最终源片核对.json").is_file():compare(cli.folder)
+    else:
+        run(cli.folder,cli.catalog,cli.reference,cli.memory)
