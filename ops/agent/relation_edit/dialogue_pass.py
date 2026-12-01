@@ -196,6 +196,63 @@ def apply_lines(parent, lines, actions, slots, pool, total):
     return checked(new, total, pool)
 
 
+def apply_ranges(parent, lines, edits, slots, pool, total):
+    """Replace half-open picture ranges. The locked dialogue clock and untouched frames survive."""
+    cursor = 0
+    cuts = []
+    for edit in sorted(edits, key=lambda item: item["start"]):
+        n, start, end = edit["line"], edit["start"], edit["end"]
+        if type(n) is not int or not 1 <= n <= len(lines):
+            raise ValueError("句号越界")
+        a, b = lines[n - 1]["out"]
+        left = lines[n - 2]["out"][1] if n > 1 else 0
+        right = lines[n]["out"][0] if n < len(lines) else total
+        if (type(start) is not int or type(end) is not int or
+                not max(left, cursor) <= start < end <= right or not (start < b and end > a)):
+            raise ValueError(f"第{n}句替换区间须与 [{a},{b}) 相交，在 [{left},{right}) 内且与其他修改不重叠")
+        key = edit["slot"]
+        if key not in slots:
+            raise ValueError(f"未知片段 {key}")
+        slot = slots[key]
+        conflict = slot_conflict(slot, lines[n - 1]["role"])
+        if conflict:
+            raise ValueError(conflict)
+        source_start = edit.get("source_start", slot["start"])
+        if type(source_start) is not int or not slot["start"] <= source_start < slot["end"]:
+            raise ValueError(f"{key} 的源入点必须在 [{slot['start']},{slot['end']})")
+        if end - start > slot["end"] - source_start and not slot["loopable"]:
+            raise ValueError(f"{key} 从此入点只余 {slot['end'] - source_start} 帧，可缩短成片区间")
+        cuts += subrows(parent, cursor, start)
+        remaining = end - start
+        while remaining:
+            count = min(remaining, slot["end"] - source_start)
+            cuts.append({"source": slot["source"], "start": source_start, "frames": count})
+            remaining -= count
+            source_start = slot["start"]
+        cursor = end
+    cuts += subrows(parent, cursor, total)
+    return checked(cuts, total, pool)
+
+
+def range_tool(version, capacity):
+    available = [r for r in capacity if r["slots"]]
+    if not available:
+        return []
+    fields = {
+        "line": {"type": "integer", "enum": [r["line"] for r in available]},
+        "start": {"type": "integer", "minimum": 0},
+        "end": {"type": "integer", "minimum": 1},
+        "slot": {"type": "string", "enum": sorted({k for r in available for k in r["slots"]})},
+        "source_start": {"type": "integer", "minimum": 0},
+    }
+    item = {"type": "object", "properties": fields, "required": ["line", "start", "end", "slot"],
+            "additionalProperties": False}
+    return [fn("patch_dialogue_ranges",
+               "局部换画面，未选区间保留当前镜头。start、end 是整片绝对帧，左含右不含。区间须与该句相交，可延至相邻空白但不能盖住别句。source_start 可省略或选段内源帧，各区间不得重叠，同句的可用 slot 见逐句可执行性。",
+               {"version": {"type": "integer", "enum": [version]},
+                "edits": {"type": "array", "minItems": 1, "items": item}})]
+
+
 def measure(film, cuts, lines, pool, observed, total):
     case = {
         "clips": pool,
@@ -283,7 +340,7 @@ def review_changed_story(folder, parent, now, story, clock, gw):
     }
 
 
-def run(parent, folder, reference, audio, timing, recheck=False):
+def run(parent, folder, reference, audio, timing, recheck=False, *, local_ranges=False, fixed_evidence=()):
     with run_lock(folder):
         state = read(parent / "state.json")
         frozen = read(parent / "frozen.json")
@@ -314,6 +371,12 @@ def run(parent, folder, reference, audio, timing, recheck=False):
         if snap is not None:
             contract["experience_sha"] = snap["sha256"]
         open_library = os.environ.get("EDIT_OPEN_LIBRARY") == "1"
+        if local_ranges:
+            contract["local_ranges"] = True
+        if fixed_evidence:
+            if open_library:
+                raise ValueError("固定候选池实验不可同时搜索全库")
+            contract["fixed_window_evidence"] = [sha(path) for path in fixed_evidence]
         if open_library:
             contract["open_catalog"] = sha(Path(os.environ["VIDEO_CATALOG"]))
         statefile = folder / "dialogue-state.json"
@@ -464,6 +527,17 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             if open_library or snap is not None
             else {}
         )
+        if fixed_evidence:
+            from dialogue_library import incorporate
+            from speaker_focus import bind_observations
+
+            for path in fixed_evidence:
+                info = read(path)
+                if info["id"] in pool or sha(Path(info["asset"]["path"])) != info["asset_sha"]:
+                    raise ValueError("固定素材重复或文件摘要不匹配")
+                bind_observations(info["looks"], actors)
+                incorporate(info, pool, observed, slot_map, looks)
+            save(inputs / "sources.json", pool)
         if open_library:
             from dialogue_library import incorporate, inspect_hit, tools_for_search
             from cast_continuity import window_search, candidate_access
@@ -563,6 +637,8 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 ]
             tools = ([apply] if (feasible if menu_feedback else slot_map) else []) + [review, finish]
 
+            if local_ranges:
+                tools += range_tool(version, capacity)
             if open_library:
                 failed_sources = {
                     s["source"]
@@ -611,6 +687,8 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             ]
 
             def validate(name, args):
+                if name == "patch_dialogue_ranges":
+                    apply_ranges(now["cuts"], lines, args["edits"], slot_map, pool, total)
                 if name == "edit_dialogue_lines":
                     apply_lines(
                         now["cuts"], lines, args["edits"], slot_map, pool, total
@@ -991,7 +1069,8 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 }
                 now["frozen"] = True
             else:
-                cuts = apply_lines(
+                edit = apply_ranges if name == "patch_dialogue_ranges" else apply_lines
+                cuts = edit(
                     now["cuts"], lines, args["edits"], slot_map, pool, total
                 )
                 changes = [

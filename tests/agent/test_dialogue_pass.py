@@ -160,3 +160,26 @@ def test_read_only_disjoint_observation_proposals_merge_atomically(tmp_path):
     ]:
         with pytest.raises(UnresolvedDraft):
             ask(parts, enabled)
+
+
+def test_range_patch_uses_model_cut_points_and_preserves_neighboring_frames():
+    from dialogue_pass import apply_ranges, range_tool, edit_capacity
+
+    parent = [{"source": "old", "start": 0, "frames": 16}]
+    lines = [{"role": "a", "out": [3, 9]}, {"role": "b", "out": [11, 14]}]
+    slots = {"M": {"actor": "a", "source": "new", "start": 2, "end": 5, "loopable": False}}
+    pool = {"old": {"frames": 16}, "new": {"frames": 8}}
+    args = {"line": 1, "start": 8, "end": 10, "slot": "M", "source_start": 3}
+    args2 = dict(args, start=4, end=5, source_start=2)
+    before = expand(parent)
+    after = expand(apply_ranges(parent, lines, [args, args2], slots, pool, 16))
+    assert after == before[:4] + [("new", 2)] + before[5:8] + [("new", 3), ("new", 4)] + before[10:]
+    cap = edit_capacity(lines, slots)
+    assert cap[0]["missing_frames"] == 3
+    assert range_tool(0, cap)[0]["function"]["name"] == "patch_dialogue_ranges"
+    assert not range_tool(0, cap[1:])
+    for bad in [[dict(args, start=10)], [dict(args, end=12)], [dict(args, source_start=5)],
+                [dict(args, start=3)], [args, args], [dict(args, line=2, start=11, end=12)]]:
+        with pytest.raises(ValueError):
+            apply_ranges(parent, lines, bad, slots, pool, 16)
+    assert expand(parent) == before
