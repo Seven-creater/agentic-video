@@ -232,7 +232,8 @@ def check_restarts(gate, folder, film, runs):
         key = "eval-motion-joined"
     try:
         raw = gate.call(key, "qwen", prompt, [attachment], limit=1200)
-        rows = parse_record(raw["choices"][0])["observations"]
+        record = parse_record(raw["choices"][0])
+        rows = record if isinstance(record, list) else record["observations"]
         if (
             not isinstance(rows, list)
             or [v["id"] for v in rows] != list(range(1, len(samples) + 1))
