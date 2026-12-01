@@ -326,25 +326,35 @@ class Gateway:
                         "MONTAGE_REMOTE_PYTHON", "../../.venv/bin/python"
                     )
                     command = f"cd {shlex.quote(self.dest)} && PYTHONPATH={shlex.quote(package)} {shlex.quote(interpreter)} model_request.py"
-                    try:
-                        run = subprocess.run(
-                            [self.remote, command],
-                            input=json.dumps(req, ensure_ascii=False),
-                            capture_output=True,
-                            text=True,
-                            timeout=480,
-                        )
-                    except subprocess.TimeoutExpired as error:
-                        raise RuntimeError(f"provider_unknown {req['key']}: response timeout, resume with the same receipt key") from error
-                    if run.returncode:
-                        note = run.stderr[-700:]
-                        if (
-                            "provider_unknown:" in note
-                            or "idempotency_conflict:" in note
-                        ):
-                            raise RuntimeError(note)
-                        raise RuntimeError(f"provider_unknown {req['key']}: {note}")
-                    save(result, json.loads(run.stdout))
+                    payload = json.dumps(req, ensure_ascii=False)
+                    for transport_attempt in range(1, 4):
+                        # The remote worker locks the exact request key and checks its payload
+                        # signature before sending anything to the provider.
+                        try:
+                            run = subprocess.run(
+                                [self.remote, command], input=payload, capture_output=True,
+                                text=True, timeout=480,
+                            )
+                        except subprocess.TimeoutExpired:
+                            note, retryable = "response timeout", True
+                        else:
+                            if not run.returncode:
+                                save(result, json.loads(run.stdout))
+                                break
+                            note = run.stderr[-700:]
+                            if "provider_unknown:" in note or "idempotency_conflict:" in note:
+                                raise RuntimeError(note)
+                            retryable = run.returncode == 255
+                        save(folder / ("transport" + suffix + ".json"), {
+                            "wire_key":req["key"], "attempt":transport_attempt,
+                            "retryable":retryable,"status":"reply_unknown"
+                        })
+                        if not retryable or transport_attempt == 3:
+                            raise RuntimeError(f"provider_unknown {req['key']}: {note}")
+                        time.sleep(transport_attempt)
+                    transport = folder / ("transport" + suffix + ".json")
+                    if transport.exists():
+                        save(transport, {"wire_key":req["key"], "attempt":transport_attempt, "status":"same_key_recovered"})
             response = read(result)["response"]
             for account in (budget, batch_budget):
                 if not account:

@@ -82,8 +82,8 @@ def trial_cuts(proposal, sources):
         validate_bindings(roles, sources)
     elif not isinstance(roles, str) or not roles.strip():
         raise ValueError("请说明拟用角色的外观和剧情身份")
-    if not isinstance(anchors, list) or len(anchors) != 3:
-        raise ValueError("请按顺序提交开场、交接、结尾三个短镜头")
+    if not isinstance(anchors, list) or not 1 <= len(anchors) <= 3:
+        raise ValueError("按本次试拼目的提交1到3段源画面和各自用途")
     cuts = []
     for row in anchors:
         if (

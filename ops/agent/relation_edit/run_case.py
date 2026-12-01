@@ -11,7 +11,7 @@ import sys
 
 from case_metrics import summarize
 from action_io import run_lock
-from media_tools import audio_hash, read, save, sha
+from media_tools import audio_hash, inspect, read, save, sha
 from preflight import check
 from task_context import bind_episode, narrative, pinned
 
@@ -39,6 +39,45 @@ def production_code_sha():
     return hashlib.sha256(
         "".join(f.name + sha(f) for f in sorted(paths)).encode()
     ).hexdigest()
+
+
+def freeze_speech_budget(folder, parent, audio, expected_frames):
+    # A budget stop is deterministic. Only a previously committed timeline may be delivered.
+    path = Path(parent["file"])
+    if sha(path) != parent["sha256"] or audio_hash(path) != audio_hash(audio):
+        raise ValueError("budget fallback parent changed")
+    selected = {**parent, "from_stage": "initial_edit"}
+    checkpoint = folder / "dialogue-state.json"
+    if checkpoint.is_file():
+        state = read(checkpoint)
+        path = folder / f"v{state['version']}.mp4"
+        if state.get("contract", {}).get("parent") != parent["sha256"]:
+            raise ValueError("budget checkpoint belongs to another parent")
+        if path.exists():
+            frames = int(
+                next(s for s in inspect(path) if s["codec_type"] == "video")[
+                    "nb_frames"
+                ]
+            )
+            if (
+                frames != expected_frames
+                or sum(c["frames"] for c in state["cuts"]) != frames
+                or audio_hash(path) != audio_hash(audio)
+            ):
+                raise ValueError(
+                    "budget checkpoint failed timeline or audio verification"
+                )
+            selected = {
+                "version": state["version"],
+                "file": str(path),
+                "sha256": sha(path),
+                "cuts": state["cuts"],
+                "from_stage": "speech_checkpoint",
+            }
+    selected.update(
+        status="incomplete", stop="budget", reason="制作额度不足，保留最近已提交版本"
+    )
+    save(folder / "dialogue-frozen.json", selected)
 
 
 def run(manifest, film, batch, evaluate=False):
@@ -134,6 +173,7 @@ def run(manifest, film, batch, evaluate=False):
                     return
             logfile = root / (name + ".log")
             with logfile.open("a") as log:
+                log_start = log.tell()
                 proc = subprocess.run(
                     [sys.executable, OPS / script, *map(str, args)],
                     env=dict(env, **(overrides or {})),
@@ -141,7 +181,10 @@ def run(manifest, film, batch, evaluate=False):
                     stderr=log,
                 )
             if proc.returncode:
-                tail = logfile.read_text(errors="replace")[-3000:]
+                log_end = logfile.stat().st_size
+                with logfile.open("rb") as stream:
+                    stream.seek(max(log_start, log_end - 3000))
+                    tail = stream.read().decode(errors="replace")
                 category = "budget" if "BudgetExceeded" in tail else "stage_failed"
                 if "provider_unknown" in tail:
                     category = "provider_unknown"
@@ -153,16 +196,32 @@ def run(manifest, film, batch, evaluate=False):
                     "exit_code": proc.returncode,
                     "resume_at": name,
                     "log": str(logfile),
+                    "log_byte_range": [log_start, log_end],
                 }
-                if name == "judge":
-                    save(root / "evaluation-failure.json", failure)
+                prior = len(list((root / "failures").glob(name + "-*.json")))
+                save(root / "failures" / f"{name}-{prior + 1}.json", failure)
+                if (
+                    name == "speech"
+                    and category == "budget"
+                    and (edit / "B/frozen.json").exists()
+                ):
+                    save(root / "speech-budget.json", failure)
+                    freeze_speech_budget(
+                        root / "speech",
+                        read(edit / "B/frozen.json"),
+                        audio,
+                        read(clock)["total_frames"],
+                    )
                 else:
-                    old = edit / "B/frozen.json"
-                    if old.exists():
-                        failure["last_frozen"] = read(old)
-                    save(root / "outcome.json", failure)
-                save(root / "metrics.json", summarize(root))
-                raise RuntimeError(f"{name}: {category}, see {logfile}")
+                    if name == "judge":
+                        save(root / "evaluation-failure.json", failure)
+                    else:
+                        old = edit / "B/frozen.json"
+                        if old.exists():
+                            failure["last_frozen"] = read(old)
+                        save(root / "outcome.json", failure)
+                    save(root / "metrics.json", summarize(root))
+                    raise RuntimeError(f"{name}: {category}, see {logfile}")
             files = expected.get(name, [])
             if name == "judge":
                 folder = (

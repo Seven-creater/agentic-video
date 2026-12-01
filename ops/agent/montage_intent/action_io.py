@@ -99,11 +99,15 @@ def native_action(
     batch_reviews=False,
     split_observation=None,
     text_only_repairs=False,
+    grow_truncated_output=False,
 ):
     history = list(history)
     retry_without_media = False
     draft = (pending or {}).get("draft")
     revision = (pending or {}).get("draft_revision", 0)
+    next_limit = limit
+    if grow_truncated_output and ((pending or {}).get("finish_reason") == "length" or (pending or {}).get("output_truncated")):
+        next_limit = min(8192, max(limit, (pending or {}).get("output_limit", limit) * 2))
     for attempt in range(attempts):
         offered = list(schemas)
         edit = next(
@@ -156,7 +160,7 @@ def native_action(
         tag = key if attempt == 0 else f"{key}-fix{attempt}"
         answer = gateway.call(
             tag, "glm", prompt, () if retry_without_media else media,
-            tools=offered, limit=limit, history=history
+            tools=offered, limit=next_limit, history=history
         )
         choice = answer["choices"][0]
         msg = choice["message"]
@@ -244,10 +248,16 @@ def native_action(
                 "next_media": "reuse_text_observations" if retry_without_media else "retain_media",
                 "error": str(error),
                 "issues": getattr(error, "issues", []),
+                "output_limit": next_limit,
                 "draft_revision": revision,
                 "draft": draft,
                 "finish_reason": choice.get("finish_reason"),
             }
+            at_cap = answer.get("usage", {}).get("completion_tokens", 0) >= next_limit
+            if grow_truncated_output and (choice.get("finish_reason") == "length" or (at_cap and isinstance(error, json.JSONDecodeError))):
+                receipt["output_truncated"] = True
+                next_limit = min(8192, 2 * next_limit)
+                receipt["retry_hint"] = "动作未执行。完整提交一项工具，只填必需参数；可用已有草稿局部修正。"
             save(gateway.root / "ledger" / tag / "rejected.json", receipt)
             if msg.get("tool_calls"):
                 history += call_receipts(msg, receipt)

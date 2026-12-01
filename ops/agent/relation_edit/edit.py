@@ -511,13 +511,13 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
         }
         trial = fn(
             "recast_or_recut_trial",
-            "直接指定本次实际采用的演员分配和三个试剪源段，返回实看与前版差异。",
+            "提交本次试拼的演员分配和1到3个源段，可只看一个说者或一组问答。试拼长度独立于成片。",
             {
                 "cast": cast,
                 "anchors": {
                     "type": "array",
                     "items": anchor,
-                    "minItems": 3,
+                    "minItems": 1,
                     "maxItems": 3,
                 },
             },
@@ -746,6 +746,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 batch_searches=True,
                 batch_reviews=True,
                 text_only_repairs=True,
+                grow_truncated_output=True,
             )
         except BudgetExceeded as err:
             state.update(status="budget", gap=str(err))

@@ -1,6 +1,7 @@
 """Verify three distinct mouth poses in order on the actual rendered frames."""
 
 from collections import defaultdict
+import re
 import subprocess
 
 import cv2
@@ -108,3 +109,29 @@ def compare(film, cuts, missing, pool, slots):
                     }
                 )
     return results
+
+
+def stop_observations(scores, focus, reason, total):
+    """Keep a model's explanation separate from measured render evidence."""
+    primary = {r["line"]: r["clear"] for r in focus}
+    timestamps = re.findall(
+        r"(?<![\d.])(\d+(?:\.\d+)?)\s*(?:秒|sec(?:onds?)?\b|s(?![A-Za-z]))",
+        reason or "",
+        re.I,
+    )
+    return {
+        "duration_frames": total,
+        "fps": 30,
+        "time_mentions_beyond_film_s": [
+            float(x) for x in timestamps if float(x) > total / 30
+        ],
+        "lines": [
+            {
+                "line": s["line"],
+                "total_frames": s["frames"],
+                "target_motion_frames": s["expected_frames"],
+                "clear_primary_frames": primary.get(s["line"]),
+            }
+            for s in scores
+        ],
+    }

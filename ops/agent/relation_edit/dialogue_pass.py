@@ -33,7 +33,7 @@ from omni_story.agent.tool_contract import call_receipts
 from omni_story.library.dialogue_mouth_tracks import rendered_mouths_by_actor
 from speech_evidence import prepare
 from speaker_focus import focus_read, attribution
-from render_witness import compare
+from render_witness import compare, stop_observations
 from task_context import (
     narrative,
     experience_packet,
@@ -529,9 +529,9 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                         "演员": actors,
                         "候选": brief,
                         "相同演员已在其他句或版本成功的口型段": comparisons,
-                        "按同框所有人比较后的逐句主说者依据": focus,
+                        "逐句说者归属（clear 是可辨说者的帧数）": focus,
                         "各句内从同一入点重新开始次数": restart_counts,
-                        "逐句": [
+                        "逐句嘴部运动（expected_frames 是实际检出的目标嘴部帧数）": [
                             {
                                 k: v
                                 for k, v in l.items()
@@ -749,6 +749,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 "attribution": final_focus,
                 "status": now.get("status", "incomplete"),
                 "reason": now.get("reason"),
+                "render_evidence": stop_observations(final_scores,final_focus,now.get("reason"),total),
                 "pose_evidence": poses,
                 "pending_motion": missing_motion,
                 "pending_primary": missing_primary,

@@ -404,3 +404,105 @@ def test_batch_contains_case_failure_and_rejects_changed_plan(tmp_path, monkeypa
     assert order == ["a", "b"] and [r["exit_code"] for r in result] == [1, 0]
     with pytest.raises(ValueError, match="批次"):
         run_batch.run(manifest, batch, ["b"], [2, 3000, 2, 3000], True, None)
+
+
+def test_short_trials_and_incremental_output_budget(tmp_path):
+    from selection_trial import trial_cuts
+
+    row = {"beat": "answer", "source": "w", "start": 0, "frames": 24}
+    pool = {"w": {"frames": 32}}
+    for count in (1, 2, 3):
+        assert (
+            len(trial_cuts({"cast": "actor", "anchors": [row] * count}, pool)) == count
+        )
+    with pytest.raises(ValueError):
+        trial_cuts({"cast": "actor", "anchors": [row] * 4}, pool)
+    limits = []
+
+    def invoke(tag, engine, prompt, media, *, tools, limit, history):
+        limits.append(limit)
+        if len(limits) == 1:
+            return {
+                "usage": {"completion_tokens": limit},
+                "choices": [{"finish_reason": "length", "message": {"content": ""}}],
+            }
+        valid = len(limits) == 3
+        call = {
+            "id": str(len(limits)),
+            "type": "function",
+            "function": {"name": "edit", "arguments": '{"x":1}' if valid else '{"x":'},
+        }
+        return {
+            "usage": {"completion_tokens": 10 if valid else limit},
+            "choices": [
+                {"finish_reason": "tool_calls", "message": {"tool_calls": [call]}}
+            ],
+        }
+
+    gateway = SimpleNamespace(root=tmp_path, call=invoke)
+    name, args, _ = native_action(
+        gateway,
+        "p",
+        "edit",
+        [fn("edit", "edit", {"x": {"type": "integer"}})],
+        grow_truncated_output=True,
+        text_only_repairs=True,
+    )
+    assert (name, args, limits) == ("edit", {"x": 1}, [2600, 5200, 8192])
+
+
+def test_transport_retry_checks_identical_remote_receipt(tmp_path, monkeypatch):
+    import model_request
+
+    for k in ("MONTAGE_SSH", "MONTAGE_SYNC", "MONTAGE_HOST", "MONTAGE_REMOTE_DIR"):
+        monkeypatch.setenv(k, "mock")
+    for k in ("MONTAGE_BATCH_DB", "MONTAGE_JUDGE_BATCH_DB"):
+        monkeypatch.delenv(k, raising=False)
+    keys = []
+
+    def wire(*args, **kw):
+        keys.append(kw["input"])
+        if len(keys) == 1:
+            return SimpleNamespace(returncode=255, stderr="connection closed")
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "response": {
+                        "model": "glm-5.3-flash",
+                        "usage": {"total_tokens": 30},
+                        "choices": [{"message": {"content": "ack"}}],
+                    }
+                }
+            ),
+        )
+
+    monkeypatch.setattr(model_request.subprocess, "run", wire)
+    monkeypatch.setattr(model_request.time, "sleep", lambda s: None)
+    gw = Gateway(tmp_path)
+    gw.set_budget("tag", 1, 12000)
+    assert gw.call("tag", "glm", "test") == gw.call("tag", "glm", "test")
+    assert len(keys) == 2 and keys[0] == keys[1]
+    assert gw.budgets["tag"].snapshot()["known_tokens"] == 30
+    assert (
+        json.loads((tmp_path / "ledger/tag/transport.json").read_text())["status"]
+        == "same_key_recovered"
+    )
+
+
+def test_stop_claims_bound_to_film_and_measured_frames_kept_separate():
+    from render_witness import stop_observations
+
+    result = stop_observations(
+        [{"line": 1, "frames": 144, "expected_frames": 142}],
+        [{"line": 1, "clear": 144}],
+        "6.04秒；超过 46s 后",
+        646,
+    )
+    assert result["time_mentions_beyond_film_s"] == [46.0]
+    assert result["lines"][0] == {
+        "line": 1,
+        "total_frames": 144,
+        "target_motion_frames": 142,
+        "clear_primary_frames": 144,
+    }

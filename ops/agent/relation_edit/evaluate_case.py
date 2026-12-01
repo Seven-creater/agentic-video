@@ -260,7 +260,13 @@ def run(root, reference, clock=None):
             mode = reads["source"]["observation"].get("mode")
             source_read = reads["source"]["observation"]
             for item in items:
-                if (
+                if item["dimension"] in ("story", "replay") and item["status"] == "na":
+                    item.update(
+                        status="unknown",
+                        evidence="成片有画面，该项可评；评审答不适用，需复核。原判 "
+                        + item["evidence"],
+                    )
+                elif (
                     item["dimension"] == "relationship"
                     and source_read.get("has_interaction") == "no"
                 ):
@@ -273,6 +279,8 @@ def run(root, reference, clock=None):
                         status="na",
                         evidence="参考为画外叙述或视觉表现，无画内对白说者要求",
                     )
+                elif item["status"] == "na" and item["dimension"] in ("relationship","speaker"):
+                    item.update(status="unknown", evidence="参考观察没有明确支持不适用，须复核。原判 "+item["evidence"])
                 elif conflict and item["dimension"] in ("speaker", "story"):
                     item.update(
                         status="unknown",
