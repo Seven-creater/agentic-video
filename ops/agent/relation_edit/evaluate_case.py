@@ -225,6 +225,37 @@ def check_restarts(gate, folder, film, runs):
     }
 
 
+def ground_replay_rating(item, playback, duration_s):
+    if playback.get("status") == "fail":
+        item.update(
+            status="fail",
+            evidence="冻结成片原速复看确认动作重启",
+            checked=playback["checked"],
+        )
+        return
+    if item.get("status") != "fail":
+        return
+    intervals = item.get("output_intervals_s")
+    if (
+        isinstance(intervals, list)
+        and len(intervals) == 2
+        and all(
+            isinstance(span, list)
+            and len(span) == 2
+            and all(type(t) in (int, float) and isfinite(t) for t in span)
+            and 0 <= span[0] < span[1] <= duration_s
+            for span in intervals
+        )
+        and intervals[0][1] <= intervals[1][0]
+    ):
+        return
+    item.update(
+        status="unknown",
+        raw_judge_evidence=item.get("evidence", ""),
+        evidence="未同时定位成片内动作的首次出现与再次开始，重播判定待核。",
+    )
+
+
 def run(root, reference, clock=None):
     outcome = read(root / "outcome.json")
     final = outcome["final"]
@@ -307,11 +338,12 @@ def run(root, reference, clock=None):
             )
             + "原声指纹一致时不得以漏听台词判定没有配音。若声画感知冲突，受影响项填unknown。"
         )
+        question += "replay 只衡量成片内部显著动作是否从头再放。它与是否复刻原片是两件事。判 fail 时在该 item 的 output_intervals_s 填成片内按时间先后、互不重叠的两段秒数 [[a,b],[c,d]] 并说明重置了哪个动作。无法定位填 unknown。"
         if anchors:
             question += "另外返回 cue_scores:[{id,status:pass/fail/unknown/na,why:依据}]。比较同一时段独立辨认的人物在对白中的作用，允许演员外观更换；配音相同或脸在画面本身不能证明归属。证据不足填unknown。"
         # Qwen's bridge accepts a single video; give the actual sound film again for adjudication.
         answer = gate.call(
-            "eval-adjudicate", "qwen", question, [folder / "sound.mp4"], limit=1700
+            "eval-adjudicate-replay-v2", "qwen", question, [folder / "sound.mp4"], limit=1700
         )
         try:
             verdict = parse_record(answer["choices"][0])
@@ -414,7 +446,10 @@ def run(root, reference, clock=None):
             playback["reason"] = "盲评认为自然，源段动作证据缺失或有冲突，保留分歧"
 
     outcome = read(root / "outcome.json")
+    duration_s = float(next(s["duration"] for s in inspect(film) if s["codec_type"] == "video"))
     for item in verdict.get("items", []):
+        if item["dimension"] == "replay":
+            ground_replay_rating(item, playback, duration_s)
         if item["dimension"] == "replay" and restarts and playback["status"] != "pass":
             if item["status"] != "fail":
                 item.update(

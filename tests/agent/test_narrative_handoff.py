@@ -351,3 +351,145 @@ def test_cut_review_scopes_extra_scenes_and_preserves_local_interval():
         )
     with pytest.raises(ValueError):
         scoped_findings(rows[1:], {"s1": [0, 185]}, 245)
+
+
+def test_same_image_repeated_classifications_preserve_evidence_and_reject_conflicts(
+    tmp_path,
+):
+    import json
+    from types import SimpleNamespace
+    from action_io import UnresolvedDraft, fn, native_action
+
+    categories = {"role": "甲", "motion": "speech", "stable": True, "why": "开口"}
+    schema = fn("record_mouths", "观察", {"image_1": {"type": "object"}})
+
+    def ask(second):
+        choices = [
+            {
+                "id": str(i),
+                "type": "function",
+                "function": {
+                    "name": "record_mouths",
+                    "arguments": json.dumps({"image_1": row}),
+                },
+            }
+            for i, row in enumerate((categories, second))
+        ]
+        gate = SimpleNamespace(
+            root=tmp_path,
+            call=lambda *a, **kw: {
+                "choices": [
+                    {"finish_reason": "tool_calls", "message": {"tool_calls": choices}}
+                ]
+            },
+        )
+        return native_action(
+            gate,
+            "key",
+            "observe",
+            [schema],
+            attempts=1,
+            split_observation="record_mouths",
+        )
+
+    _, args, original = ask(dict(categories, why="闭口再张开"))
+    assert (
+        args["image_1"]["why"] == "开口 / 闭口再张开"
+        and len(original["tool_calls"]) == 2
+    )
+    with pytest.raises(UnresolvedDraft):
+        ask(dict(categories, motion="other"))
+
+
+def test_rejected_mouth_observation_stays_unknown_and_does_not_abort_window(
+    tmp_path, monkeypatch
+):
+    import numpy as np
+    import speech_evidence as se
+    from types import SimpleNamespace
+    from action_io import UnresolvedDraft
+    from media_tools import read
+
+    frames = np.zeros((8, 40, 40, 3), dtype=np.uint8)
+    monkeypatch.setattr(se, "sampled_frames", lambda *a, **k: frames)
+    monkeypatch.setattr(se, "major_picture_changes", lambda f: [])
+    monkeypatch.setattr(
+        se,
+        "candidates",
+        lambda *args: [(0, 8, {0: [1, 1, 2], 3: [1, 1, 3], 7: [1, 1, 2]})],
+    )
+    monkeypatch.setattr(se, "witness_frames", lambda points: list(points))
+    monkeypatch.setattr(se, "sheet", lambda *args: None)
+
+    def reject(*a, **kw):
+        raise UnresolvedDraft({"error": "两个分类冲突"}, [])
+
+    monkeypatch.setattr(se, "native_action", reject)
+    result = se.scan_window(
+        "example",
+        {"path": "unused", "frames": 8},
+        tmp_path,
+        {"a": "圆耳"},
+        SimpleNamespace(root=tmp_path),
+    )
+    assert result["slots"] == [] and result["observations"][0]["motion"] == "unknown"
+    assert (
+        read(tmp_path / "example-receipt-0.json")["rejection"]["error"]
+        == "两个分类冲突"
+    )
+
+
+def test_replay_rating_grounds_failure_in_two_output_intervals():
+    from evaluate_case import ground_replay_rating
+
+    item = {"status": "fail", "evidence": "没有复刻原片地标"}
+    ground_replay_rating(item, {"status": "not_applicable"}, 20)
+    assert item["status"] == "unknown" and "地标" in item["raw_judge_evidence"]
+    valid = {"status": "fail", "output_intervals_s": [[1.0, 1.5], [2.0, 2.5]]}
+    ground_replay_rating(valid, {"status": "not_applicable"}, 20)
+    assert valid["status"] == "fail"
+    ground_replay_rating(
+        item, {"status": "fail", "checked": [{"motion": "restart"}]}, 20
+    )
+    assert item["status"] == "fail" and item["checked"]
+
+
+def test_single_lead_visual_transition_reports_actual_time_of_other_scene_witness():
+    from cast_continuity import timeline_coverage
+
+    ref = {
+        "scenes": [
+            {
+                "id": "one",
+                "kind": "main",
+                "mode": "visual",
+                "people": ["p"],
+                "a": 0,
+                "b": 2,
+            },
+            {
+                "id": "two",
+                "kind": "main",
+                "mode": "visual",
+                "people": ["p"],
+                "a": 2,
+                "b": 3,
+            },
+        ]
+    }
+    cuts = [
+        {"source": "room", "start": 0, "frames": 30},
+        {"source": "field", "start": 0, "frames": 60},
+    ]
+    proof = [
+        {
+            "scene": "two",
+            "role": "p",
+            "window": "field",
+            "frame": 10,
+            "visible": "主角跑动",
+        }
+    ]
+    first, second = timeline_coverage(ref, proof, cuts)
+    assert first["other_scene_anchors_used_here"][0]["output_frame"] == 40
+    assert not second["other_scene_anchors_used_here"]

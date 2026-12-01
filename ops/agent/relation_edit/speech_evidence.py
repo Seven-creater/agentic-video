@@ -7,7 +7,7 @@ from pathlib import Path
 from speaker_focus import actor_labels, observed_role
 
 import numpy as np
-from action_io import checked_json, compact, fn, native_action
+from action_io import UnresolvedDraft, checked_json, compact, fn, native_action
 from dialogue_loop import board, indexed_frames
 from media_tools import read, save, sha
 from omni_story.library.dialogue_mouth_detail import (
@@ -157,17 +157,43 @@ def scan_window(source, clip, folder, actors, gateway):
                 }
                 for i in range(len(block))
             }
-            name, args, message = native_action(
-                gateway,
-                prior_key + "-structured",
-                "每张附图是一个追踪目标，依次写到对应的 image_1 等参数。演员role填写实际可见外观；匹配已知外观时原样照录，其他人直接写外观。"
-                + prompt.split("返回")[0]
-                + compact(labels),
-                [fn("record_mouths", "按附图分别登记实际嘴部动作及演员。", cols)],
-                media=[t["path"] for t in block],
-                limit=2400,
-                split_observation="record_mouths",
-            )
+            try:
+                name, args, message = native_action(
+                    gateway,
+                    prior_key + "-structured",
+                    "每张附图是一个追踪目标，依次写到对应的 image_1 等参数。演员role填写实际可见外观；匹配已知外观时原样照录，其他人直接写外观。"
+                    + prompt.split("返回")[0]
+                    + compact(labels),
+                    [fn("record_mouths", "按附图分别登记实际嘴部动作及演员。", cols)],
+                    media=[t["path"] for t in block],
+                    limit=2400,
+                    split_observation="record_mouths",
+                )
+            except UnresolvedDraft as exc:
+                # A rejected observation cannot create a usable slot. Retain the gap
+                # without discarding other clips or the next block of this source.
+                rows = [
+                    {
+                        "id": t["id"],
+                        "source": source,
+                        "start": t["start"],
+                        "end": t["end"],
+                        "witness": t["witness"],
+                        "image": t["path"].name,
+                        "motion": "unknown",
+                        "role": "?",
+                        "stable": False,
+                        "why": str(exc),
+                        "status": "unverified",
+                    }
+                    for t in block
+                ]
+                observations.extend(rows)
+                save(
+                    folder / (source.replace(":", "_") + f"-receipt-{offset}.json"),
+                    {"status": "unverified", "rows": rows, "rejection": exc.receipt},
+                )
+                continue
             out = {
                 "rows": [
                     dict(

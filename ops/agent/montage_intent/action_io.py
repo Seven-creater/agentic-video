@@ -183,13 +183,36 @@ def native_action(
                     raise ValueError("重复调用编号")
                 for c in calls:
                     part = json.loads(c["function"]["arguments"])
-                    if (
-                        not isinstance(part, dict)
-                        or not part
-                        or merged.keys() & part.keys()
-                    ):
-                        raise ValueError("观察项重复、为空或不是对象，未发表")
-                    merged.update(part)
+                    if not isinstance(part, dict) or not part:
+                        raise ValueError("观察参数为空或不是对象，未发表")
+                    for field, value in part.items():
+                        if field in merged:
+                            prior = merged[field]
+                            # Read-only observations of one attachment may repeat the same
+                            # classifications in different words. Keep both witnesses.
+                            if (
+                                split_observation != "record_mouths"
+                                or not all(
+                                    isinstance(row, dict)
+                                    and set(row) == {"role", "motion", "stable", "why"}
+                                    and type(row["stable"]) is bool
+                                    and isinstance(row["why"], str)
+                                    and row["why"].strip()
+                                    for row in (prior, value)
+                                )
+                                or any(
+                                    prior[k] != value[k]
+                                    for k in ("role", "motion", "stable")
+                                )
+                            ):
+                                raise ValueError("同一观察项的分类冲突，未发表")
+                            value = {
+                                **prior,
+                                "why": " / ".join(
+                                    dict.fromkeys([prior["why"], value["why"]])
+                                ),
+                            }
+                        merged[field] = value
                 single = {
                     **calls[0],
                     "function": {**calls[0]["function"], "arguments": compact(merged)},

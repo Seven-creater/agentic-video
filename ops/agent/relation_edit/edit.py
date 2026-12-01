@@ -889,7 +889,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             "各场实际用了哪些选材依据": timeline_coverage(
                 common["reference"], proof, oldcuts
             )
-            if check_ensemble and oldcuts
+            if proof and oldcuts
             else [],
             "素材足够性决策": "按当前叙事段判断。若池内镜头已够可直接用；回库请针对现有画面无法表达的具体缺口。人物是否延续或更换以参考为准。",
             "经验": decision_experience(experience, schemas),
@@ -1228,6 +1228,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                         receipt["ensemble"] = state["ensemble"]
                     except (ValueError, BudgetExceeded) as error:
                         receipt["ensemble_unverified"] = str(error)
+                if proof:
                     receipt["selected_source_evidence"] = timeline_coverage(
                         common["reference"], proof, rows
                     )

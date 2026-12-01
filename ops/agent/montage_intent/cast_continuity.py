@@ -251,7 +251,7 @@ def pool_duration(reference, proof, pool, fps=30):
 
 def timeline_coverage(reference, proof, cuts, fps=30):
     """Source evidence is an anchor, not a claim about every frame in the window."""
-    groups = main_groups(reference)
+    groups = casting_groups(reference)
     scenes = [s for s in reference["scenes"] if s["id"] in groups]
     result = []
     for s in scenes:
@@ -260,24 +260,34 @@ def timeline_coverage(reference, proof, cuts, fps=30):
         pos = 0
         sources = set()
         anchored = set()
+        neighboring_anchors = []
         for cut in cuts:
             left, right = max(a, pos), min(b, pos + cut["frames"])
             if left < right:
                 sources.add(cut["source"])
                 lo, hi = cut["start"] + left - pos, cut["start"] + right - pos
-                anchored.update(
-                    v["role"]
-                    for v in proof
-                    if v["window"] == cut["source"]
-                    and v["scene"] == s["id"]
-                    and lo <= v["frame"] < hi
-                )
+                for mark in proof:
+                    if mark["window"] != cut["source"] or not lo <= mark["frame"] < hi:
+                        continue
+                    if mark["scene"] == s["id"]:
+                        anchored.add(mark["role"])
+                    else:
+                        neighboring_anchors.append(
+                            {
+                                "intended_scene": mark["scene"],
+                                "output_frame": left + mark["frame"] - lo,
+                                "source": mark["window"],
+                                "source_frame": mark["frame"],
+                                "seen": mark.get("visible", ""),
+                            }
+                        )
             pos += cut["frames"]
         result.append(
             {
                 "scene": s["id"],
                 "out": [a, b],
                 "sources": sorted(sources),
+                "other_scene_anchors_used_here": neighboring_anchors,
                 "roles_without_exact_anchor": sorted(needed - anchored),
             }
         )
