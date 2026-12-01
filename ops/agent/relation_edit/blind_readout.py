@@ -39,12 +39,12 @@ def run(folder, old, new):
             + (
                 "静音观看，勿猜台词。"
                 if silent
-                else "带声观看，按先后辨认谁问、谁答，将听到的词对到可见外观。"
+                else "带声观看，按实际的表达方式复述。画内对白才辨认问答者，旁白或纯音乐请注明。"
             )
             + "输出 JSON 含 story、evidence、unclear、clarity。clarity 按0无法判断、1部分可辨、2全程可辨。"
         )
         result = gate.call(
-            "blind-" + folder.name + "-" + path.stem,
+            "blind-v2-" + folder.name + "-" + path.stem,
             "qwen",
             instruction,
             [path],

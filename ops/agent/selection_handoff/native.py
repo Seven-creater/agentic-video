@@ -1,6 +1,7 @@
 """Commit a handoff with evidence and let GLM see and confirm or revise its receipt."""
 
 import argparse
+from task_context import experience_packet, decision_experience
 from action_io import fn, native_action, compact, run_lock
 from omni_story.agent.tool_contract import call_receipts
 from handoff import check_list
@@ -62,15 +63,32 @@ def select(film, group):
         + compact(
             {
                 "reference": brief(film),
+                "experience": decision_experience(
+                    experience_packet(
+                        "scene",
+                        brief(film),
+                        {k: catalog["windows"][k] for k in allowed},
+                    ),
+                    [submit, stop],
+                ),
                 "scene_plan": read(folder / "scenes.json"),
                 "previous_proposal": prior,
                 "windows": opts,
             }
         )
     )
+    journal = folder / "native-events.json"
+    events = read(journal) if journal.exists() else []
     history = []
     draft = None
-    for i in range(4):
+    if events:
+        last = events[-1]
+        if last["tool"] == "confirm_handoff":
+            save(folder / "native-windows.json", last["result"])
+            return last["result"]
+        history = call_receipts(last["call"], last["result"])
+        draft = last["result"]["draft"]
+    for i in range(len(events), 4):
 
         def verify(name, args):
             if name == "commit_windows":
@@ -86,21 +104,23 @@ def select(film, group):
         )
         if name == "confirm_handoff":
             result = {**draft, "confirmed": True, "reason": args["reason"]}
+            events.append({"tool": name, "args": args, "call": call, "result": result})
+            save(journal, events)
             save(folder / "native-windows.json", result)
             return result
         old_ids = [v["id"] for v in (draft or {}).get("picks", [])]
         draft = {**args, "confirmed": False}
         save(folder / "native-draft.json", draft)
-        history = call_receipts(
-            call,
-            {
-                "executed": True,
-                "draft": draft,
-                "same_windows": old_ids == [v["id"] for v in args["picks"]],
-                "scope": "仅暂存，尚未交给剪辑。满意可 confirm_handoff；想换窗口或补证可 commit_windows。",
-                "decisions_left": 3 - i,
-            },
-        )
+        receipt = {
+            "executed": True,
+            "draft": draft,
+            "same_windows": old_ids == [v["id"] for v in args["picks"]],
+            "scope": "仅暂存，尚未交给剪辑。满意可 confirm_handoff；想换窗口或补证可 commit_windows。",
+            "decisions_left": 3 - i,
+        }
+        events.append({"tool": name, "args": args, "call": call, "result": receipt})
+        save(journal, events)
+        history = call_receipts(call, receipt)
     save(
         folder / "native-windows.json",
         {**draft, "confirmed": False, "status": "decision_budget"},

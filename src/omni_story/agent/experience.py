@@ -89,7 +89,7 @@ def validate(row):
             raise ValueError('源区间无效')
 
 
-def publish(store, library_sha, rows, evidence_sha):
+def publish(store, library_sha, rows, evidence_sha, expected_revision=None):
     if not all(SHA.fullmatch(v) for v in [library_sha, evidence_sha]):
         raise ValueError('索引与反馈证据须有 SHA-256')
     if not isinstance(rows, list) or not rows:
@@ -105,6 +105,12 @@ def publish(store, library_sha, rows, evidence_sha):
         )
         db.execute('CREATE INDEX IF NOT EXISTS by_name ON revisions(library,name,rev)')
         db.execute('BEGIN IMMEDIATE')
+        if expected_revision is not None:
+            name, revision = expected_revision
+            latest = db.execute("SELECT max(rev) FROM revisions WHERE library=? AND name=?",
+                                (library_sha,name)).fetchone()[0]
+            if latest != revision:
+                raise ValueError("candidate revision changed since evaluation")
         for row in rows:
             value = encode(dict(row, evidence_sha256=evidence_sha))
             last = db.execute(

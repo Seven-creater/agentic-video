@@ -21,7 +21,6 @@ from media_tools import (
     checked,
     expand,
     ff,
-    inspect,
     proxy,
     read,
     render,
@@ -34,6 +33,14 @@ from omni_story.agent.tool_contract import call_receipts
 from omni_story.library.dialogue_mouth_tracks import rendered_mouths_by_actor
 from speech_evidence import prepare
 from speaker_focus import focus_read, attribution
+from render_witness import compare
+from task_context import (
+    narrative,
+    experience_packet,
+    pinned,
+    decision_experience,
+    used_facts,
+)
 
 
 def apply_lines(parent, lines, actions, slots, pool, total):
@@ -158,6 +165,13 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             "cast": state["cast"],
             "pool": {k: sha(Path(v["path"])) for k, v in pool.items()},
         }
+        story = narrative(common["reference"])
+        snap = pinned()
+        if snap is not None:
+            contract["experience_sha"] = snap["sha256"]
+        open_library = os.environ.get("EDIT_OPEN_LIBRARY") == "1"
+        if open_library:
+            contract["open_catalog"] = sha(Path(os.environ["VIDEO_CATALOG"]))
         statefile = folder / "dialogue-state.json"
         if statefile.exists():
             now = read(statefile)
@@ -199,6 +213,24 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 "frozen": False,
             }
             save(statefile, now)
+        if not story["has_dialogue"] and "scenes" in common["reference"]:
+            shutil.copyfile(before, folder / "v0.mp4")
+            now.update(frozen=True, stop="not_applicable")
+            save(statefile, now)
+            save(
+                folder / "dialogue-frozen.json",
+                {
+                    "file": str(folder / "v0.mp4"),
+                    "sha256": sha(before),
+                    "version": 0,
+                    "stop": "not_applicable",
+                    "status": frozen.get("status"),
+                    "pending": [],
+                    "attribution": [],
+                    "reason": "参考没有可归属的画内对白",
+                },
+            )
+            return now
         gw = Gateway(folder)
         gw.set_budget(
             "mouth-",
@@ -233,10 +265,27 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             read(script)
             if script.exists()
             else reconcile(
-                gw, evidence, ref, audio, total, draft, timing["lines"], actors
+                gw, evidence, ref, audio, total, draft, timing["lines"], actors, story
             )
         )
         lines = clock["lines"]
+        if not lines:
+            shutil.copyfile(before, folder / "v0.mp4")
+            now.update(frozen=True, stop="not_applicable")
+            save(statefile, now)
+            save(
+                folder / "dialogue-frozen.json",
+                {
+                    "file": str(folder / "v0.mp4"),
+                    "sha256": sha(before),
+                    "version": 0,
+                    "status": frozen.get("status"),
+                    "stop": "not_applicable",
+                    "pending": [],
+                    "attribution": [],
+                },
+            )
+            return now
         slots = {s["id"]: s for v in observed.values() for s in v["slots"]}
         # Seam difference is a cost shown to the editor. A plain camera change is not proof
         # that an observed, stationary speaking performance cannot be reused.
@@ -253,6 +302,24 @@ def run(parent, folder, reference, audio, timing, recheck=False):
         shutil.copyfile(audio, inputs / "line.m4a")
         if not (folder / "v0.mp4").exists():
             shutil.copyfile(before, folder / "v0.mp4")
+        catalog = (
+            read(Path(os.environ["VIDEO_CATALOG"]))
+            if open_library or snap is not None
+            else {}
+        )
+        if open_library:
+            from dialogue_library import incorporate, inspect_hit, tools_for_search
+            from cast_continuity import window_search
+
+            for key in now.get("supplements", []):
+                incorporate(
+                    inspect_hit(gw, evidence, key, actors),
+                    pool,
+                    observed,
+                    slot_map,
+                    looks,
+                )
+            save(inputs / "sources.json", pool)
         while not now["frozen"] and len(now["events"]) < now.get("step_limit", 8):
             version = now["version"]
             film = folder / f"v{version}.mp4"
@@ -262,6 +329,23 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     stats_file, measure(film, now["cuts"], lines, pool, observed, total)
                 )
             scores = read(stats_file)
+            witness_file = folder / f"v{version}-pose-evidence.json"
+            if not witness_file.exists():
+                save(
+                    witness_file,
+                    compare(
+                        film,
+                        now["cuts"],
+                        [s for s in scores if not s["expected_frames"]],
+                        pool,
+                        slot_map,
+                    ),
+                )
+            witnesses = read(witness_file)
+            for item in scores:
+                poses = witnesses.get(str(item["line"]), [])
+                item["rendered_pose_groups"] = len(poses)
+                item["rendered_pose_example"] = poses[:1]
             focus = attribution(lines, now["cuts"], slot_map, looks)
             save(folder / f"v{version}-focus.json", focus)
             use = {
@@ -299,42 +383,27 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     "reason": {"type": "string", "minLength": 1},
                 },
             )
-            tools = ([apply] if slot_map else []) + [finish]
+            review = fn(
+                "review_dialogue_line",
+                "重看当前版指定句的带声原速区间，保留真实帧范围。",
+                {"line": {"type": "integer", "minimum": 1, "maximum": len(lines)}},
+            )
+            tools = ([apply] if slot_map else []) + [review, finish]
+
+            if open_library:
+                tools += tools_for_search(now.get("search_hits", []))
+            transfer = (
+                experience_packet(
+                    "dialogue",
+                    common["reference"],
+                    {k: catalog["windows"][k] for k in pool},
+                )
+                if snap is not None
+                else {}
+            )
+            available_experience = decision_experience(transfer, tools)
 
             def validate(name, args):
-                if (
-                    name == "finish_dialogue"
-                    and args["status"] == "complete"
-                    and (
-                        any(not s["expected_frames"] for s in scores)
-                        or any(not v["clear"] for v in focus)
-                    )
-                ):
-                    gaps = []
-                    for item, view in zip(scores, focus):
-                        if item["expected_frames"] and view["clear"]:
-                            continue
-                        choices = [
-                            k
-                            for k, slot in slot_map.items()
-                            if slot["actor"] == item["role"]
-                            and looks[k]["primary"] == item["role"]
-                        ]
-                        gaps.append(
-                            {
-                                "line": item["line"],
-                                "out": item["out"],
-                                "mouth_frames": item["expected_frames"],
-                                "clear_primary_frames": view["clear"],
-                                "conflict_frames": view["conflict"],
-                                "available_slots_with_matching_primary": choices,
-                            }
-                        )
-                    raise ValueError(
-                        "尚待核实的开闭或全画面说者："
-                        + compact(gaps)
-                        + "。可选择返修或带缺口停止。"
-                    )
                 if name == "edit_dialogue_lines":
                     apply_lines(
                         now["cuts"], lines, args["edits"], slot_map, pool, total
@@ -413,13 +482,50 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 )
                 restart_counts.append(count)
             prompt = (
-                "你在锁定原音、选材和演员的成片上修对白。先带声看当前片，先后两对交谈者要能理解。"
+                "你在锁定原音和选角的成片上修对白。按参考中实际的发言关系剪；旁白、无对白和插镜不要求嘴动。"
                 "每句优先让该说者确实动嘴。允许局部原地说话动作循环；可同一段用于不同句，也可用多个短段组合。"
                 "若上一版对同一发言人测到动嘴而本版变成0，要对照其源段和当前片再决定。已剪好的句可保留。seam_pixel_mae越大接缝越明显，优先平顺的循环，最后一段省略frames会贴合整句。没有嘴部证据的句可留原画，未改的句保留不动。减少错人、跳动作、短周期反复和多余切换，保留有用的同框。"
-                "同框时目标嘴虽动，但另一个演员若更抢眼观众仍会认错；看每段full_frame_primary。整句维持原地同框、允许循环。全画面无法归属时诚实交付缺口。附片当前版；实测是指定演员嘴部轨迹在渲染后再次检出的帧数，有漏检。比较后决定改还是交付。"
+                "同框时目标嘴虽动，但另一个演员若更抢眼观众仍会认错；看每段full_frame_primary。对白可用合适的原地循环。全画面无法归属时诚实交付缺口。附片当前版；实测是指定演员嘴部轨迹在渲染后再次检出的帧数，有漏检。轮廓未检出时比较实帧三姿势、主说者、重播及看片观感。可按整体证据主动交付并说明局限，证据矛盾可选择局部重看。"
                 + compact(
                     {
                         "当前版本": version,
+                        "参考意图": story,
+                        "角色与库标签": {
+                            c["role"]: {
+                                "选定外观": c["actor"],
+                                "证据窗口": c["source"],
+                                "该窗所有实际标签": catalog["windows"][c["source"]][
+                                    "people"
+                                ],
+                            }
+                            for c in state["cast"]
+                        }
+                        if open_library
+                        else {},
+                        "素材范围": "开放全库。已有段不足时可补搜，再核实源窗。"
+                        if open_library
+                        else "本次实验固定素材池",
+                        "剩余额度": {
+                            **gw.budgets["mouth-"].snapshot(),
+                            "含本轮的决策步数": now.get("step_limit", 8)
+                            - len(now["events"]),
+                        },
+                        "本片检索记录": [
+                            {
+                                "args": e["args"],
+                                "命中数": e["result"].get("total"),
+                                "已入池": sorted(
+                                    set(e["result"].get("windows", {})) & set(pool)
+                                ),
+                                "仍可取回": sorted(
+                                    set(e["result"].get("windows", {})) - set(pool)
+                                )[:4],
+                            }
+                            for e in now["events"]
+                            if e["tool"] == "search_windows"
+                        ][-5:],
+                        "停止提示": "已有画面能清楚表达可直接交付。相同结果反复出现、素材遮住嘴或预算不足时可带缺口停止。",
+                        "经验": available_experience,
                         "演员": actors,
                         "候选": brief,
                         "相同演员已在其他句或版本成功的口型段": comparisons,
@@ -439,6 +545,14 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 )
             )
             i = len(now["events"])
+            packet = folder / f"dialogue-input-{i}.json"
+            if packet.exists():
+                cached = read(packet)
+                if cached["version"] != version or cached["tools"] != tools:
+                    raise ValueError("已发工具契约与当前版本不符")
+                prompt = cached["prompt"]
+            else:
+                save(packet, {"version": version, "tools": tools, "prompt": prompt})
             digest = hashlib.sha256(
                 compact([prompt, tools, now["history"]]).encode()
             ).hexdigest()[:12]
@@ -449,7 +563,8 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     prompt,
                     tools,
                     validate,
-                    [proxy_path],
+                    [] if now.get("seen_version") == version else [proxy_path],
+                    text_only_repairs=True,
                     limit=3000,
                     history=now["history"],
                 )
@@ -457,11 +572,89 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 now.update(frozen=True, stop="budget", reason=str(exc))
                 break
             except UnresolvedDraft as error:
+                now["seen_version"] = version
                 now["events"].append({"tool": "rejected", "result": error.receipt})
                 now["history"] = error.history
                 save(statefile, now)
                 continue
-            if name == "finish_dialogue":
+            now["seen_version"] = version
+            if name == "search_windows":
+                receipt = window_search(
+                    catalog["windows"], args["actors"], args["query"], args["offset"]
+                )
+                found = set(receipt["windows"]) | set(
+                    receipt.get("suggested_windows", {})
+                )
+                previous = set(now.get("search_hits", []))
+                receipt.update(
+                    new_windows=sorted(found - previous),
+                    already_in_pool=sorted(found & set(pool)),
+                    previously_offered=sorted(found & previous),
+                    remaining_steps=now.get("step_limit", 8) - i - 1,
+                )
+                now["search_hits"] = sorted(previous | found)
+            elif name == "inspect_dialogue_window":
+                key = args["id"]
+                if key in pool:
+                    receipt = {
+                        "source": key,
+                        "cached": True,
+                        "slots": [k for k, s in slot_map.items() if s["source"] == key],
+                    }
+                else:
+                    try:
+                        info = inspect_hit(gw, evidence, key, actors)
+                        incorporate(info, pool, observed, slot_map, looks)
+                        now.setdefault("supplements", []).append(key)
+                        save(inputs / "sources.json", pool)
+                        save(folder / "speech-slots.json", slot_map)
+                        save(evidence / "whole-shot-attribution.json", looks)
+                        receipt = {
+                            "source": key,
+                            "slots": list(info["slots"]),
+                            "observed": info["looks"],
+                            "source_sha": info["asset_sha"],
+                        }
+                    except (BudgetExceeded, ValueError) as e:
+                        receipt = {"executed": False, "error": str(e), "source": key}
+            elif name == "review_dialogue_line":
+                n = args["line"]
+                a, b = lines[n - 1]["out"]
+                clip = folder / f"v{version}-line{n}.mp4"
+                if not clip.exists():
+                    ff(
+                        "-i",
+                        film,
+                        "-ss",
+                        a / 30,
+                        "-t",
+                        (b - a) / 30,
+                        "-threads",
+                        2,
+                        clip,
+                    )
+                observe_key = f"mouth-review-v{version}-line{n}"
+                try:
+                    view = checked_json(
+                        gw,
+                        observe_key,
+                        '只报告实际观感、主要发言者外观、重复与不确定。JSON {"observation":"画面和声音依据"}',
+                        lambda d: (
+                            isinstance(d.get("observation"), str)
+                            and bool(d["observation"].strip())
+                        ),
+                        [clip],
+                    )
+                    receipt = {
+                        "version": version,
+                        "out": [a, b],
+                        "media_sha": sha(clip),
+                        **view,
+                    }
+                except BudgetExceeded as e:
+                    receipt = {"executed": False, "error": str(e), "version": version}
+            elif name == "finish_dialogue":
+                now.update(stop="model", status=args["status"], reason=args["reason"])
                 receipt = {
                     "version": version,
                     "status": args["status"],
@@ -503,6 +696,9 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     save(folder / f"v{version + 1}.json", {"cuts": cuts, **receipt})
                 else:
                     receipt["reason"] = "逐帧相同，已复用当前版；可直接结束或换其他段"
+            receipt["cited_experience"] = args.get("experience_refs", [])
+            if transfer:
+                receipt["source_fact_frames"] = used_facts(transfer, now["cuts"])
             now["events"].append(
                 {
                     "tool": name,
@@ -523,7 +719,25 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             save(stats, measure(film, now["cuts"], lines, pool, observed, total))
         save(statefile, now)
         final_focus = attribution(lines, now["cuts"], slot_map, looks)
-        missing_motion = [l["line"] for l in read(stats) if not l["expected_frames"]]
+        final_scores = read(stats)
+        final_witness = folder / f"v{now['version']}-pose-evidence.json"
+        if not final_witness.exists():
+            save(
+                final_witness,
+                compare(
+                    film,
+                    now["cuts"],
+                    [s for s in final_scores if not s["expected_frames"]],
+                    pool,
+                    slot_map,
+                ),
+            )
+        poses = read(final_witness)
+        missing_motion = [
+            l["line"]
+            for l in final_scores
+            if not l["expected_frames"] and not poses.get(str(l["line"]))
+        ]
         missing_primary = [l["line"] for l in final_focus if not l["clear"]]
         save(
             folder / "dialogue-frozen.json",
@@ -533,6 +747,9 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 "file": str(film),
                 "stop": now.get("stop", "model"),
                 "attribution": final_focus,
+                "status": now.get("status", "incomplete"),
+                "reason": now.get("reason"),
+                "pose_evidence": poses,
                 "pending_motion": missing_motion,
                 "pending_primary": missing_primary,
                 "pending": sorted(set(missing_motion + missing_primary)),

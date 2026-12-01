@@ -2,7 +2,8 @@
 
 import sys
 from pathlib import Path
-from action_io import fn, native_action, compact
+from task_context import experience_packet, decision_experience
+from action_io import UnresolvedDraft, fn, native_action, compact
 from cast_continuity import (
     main_groups,
     shared_roles,
@@ -43,7 +44,11 @@ def choose(gateway, root, film, group, reference, catalog):
         return read(saved)
     windows = catalog["windows"]
     groups = main_groups(reference)
-    allowed = {s["id"]: s["people"] for s in reference["scenes"]}
+    allowed = {s["id"]: list(s["people"]) for s in reference["scenes"]}
+    for turn in reference.get("turns", []):
+        for role in (turn["speaker"], turn["listener"]):
+            if role != "?" and role not in allowed[turn["scene"]]:
+                allowed[turn["scene"]].append(role)
     prior = read(folder / "windows.json")
     sampled = {}
     sheets = {}
@@ -126,6 +131,8 @@ def choose(gateway, root, film, group, reference, catalog):
                 active = list(result["shown_frames"])
                 look(active)
     if events:
+        if events[-1].get("repair_history"):
+            history = events[-1]["repair_history"]
         if events[-1].get("message"):
             history = call_receipts(events[-1]["message"], events[-1]["receipt"])
         rejected = sorted(
@@ -174,6 +181,12 @@ def choose(gateway, root, film, group, reference, catalog):
             + compact(
                 {
                     "main_scenes": reference["scenes"],
+                    "experience": decision_experience(
+                        experience_packet(
+                            "scene", reference, {k: windows[k] for k in sampled}
+                        ),
+                        [search, inspect, submit],
+                    ),
                     "shared": shared_roles(groups),
                     "catalog_size": len(windows),
                     "common_pairs": catalog_pairs(windows),
@@ -212,6 +225,14 @@ def choose(gateway, root, film, group, reference, catalog):
             if name == "inspect_windows" and set(args["ids"]) - windows.keys():
                 raise ValueError("请用实际窗口编号")
             if name == "confirm_cast":
+                # The handoff is a pool. Distinct narrative uses of the same source share one entry.
+                merged = {}
+                for row in args["picks"]:
+                    previous = merged.setdefault(row["id"], dict(row))
+                    for field in ("use", "evidence"):
+                        if row[field] != previous[field]:
+                            previous[field] += " / " + row[field]
+                args["picks"] = list(merged.values())
                 check_list(args, sampled, 4, ["use", "evidence"], require_gap=True)
                 selected = {v["id"] for v in args["picks"]}
                 validate_cast_proof(
@@ -223,16 +244,29 @@ def choose(gateway, root, film, group, reference, catalog):
                     allowed,
                 )
 
-        name, args, msg = native_action(
-            gateway,
-            f"ensemble-{film}-{group}-visual-{i}",
-            prompt,
-            [search, inspect, submit],
-            validate,
-            [sheets[k] for k in active],
-            history=history,
-            batch_searches=True,
-        )
+        try:
+            name, args, msg = native_action(
+                gateway,
+                f"ensemble-{film}-{group}-visual-{i}",
+                prompt,
+                [search, inspect, submit],
+                validate,
+                [sheets[k] for k in active],
+                history=history,
+                batch_searches=True,
+            )
+        except UnresolvedDraft as exc:
+            history = exc.history
+            events.append(
+                {
+                    "tool": "rejected",
+                    "args": {},
+                    "receipt": exc.receipt,
+                    "repair_history": history,
+                }
+            )
+            save(path, events)
+            continue
         if name == "parallel_search":
             receipt = parallel_search(windows, args["queries"])
         elif name == "search_windows":

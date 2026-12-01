@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from urllib.error import HTTPError
 
 
@@ -138,8 +139,27 @@ def worker():
 
 class Gateway:
     def __init__(self, root):
+        from request_budget import RequestBudget
         self.budgets = {}
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / "request-namespace").open("a+") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            stream.seek(0)
+            self.namespace = stream.read().strip()
+            if not self.namespace:
+                self.namespace = uuid.uuid4().hex
+                stream.write(self.namespace)
+                stream.flush()
+                os.fsync(stream.fileno())
+        self.batch_budget = None
+        if os.environ.get("MONTAGE_BATCH_DB"):
+            self.batch_budget = RequestBudget(Path(os.environ["MONTAGE_BATCH_DB"]), "all",
+                int(os.environ["MONTAGE_BATCH_CALLS"]), int(os.environ["MONTAGE_BATCH_TOKENS"]))
         self.root = root
+        self.judge_budget = self.batch_budget
+        if os.environ.get("MONTAGE_JUDGE_BATCH_DB"):
+            self.judge_budget = RequestBudget(Path(os.environ["MONTAGE_JUDGE_BATCH_DB"]), "evaluation",
+                int(os.environ["MONTAGE_JUDGE_BATCH_CALLS"]), int(os.environ["MONTAGE_JUDGE_BATCH_TOKENS"]))
         self.remote = os.environ["MONTAGE_SSH"]
         self.sync = os.environ["MONTAGE_SYNC"]
         self.host = os.environ["MONTAGE_HOST"]
@@ -183,11 +203,32 @@ class Gateway:
             fcntl.flock(lock, fcntl.LOCK_EX)
             return self._send(key, engine, prompt, media, tools, limit, history)
 
+    def upload_media(self, file, name, folder):
+        from media_tools import save
+
+        # This stage has not sent a model request. Content-addressed uploads can be retried.
+        record = folder / ("upload-" + name + ".json")
+        argv = [self.sync, str(file.resolve(strict=True)), self.host + ":" + self.dest + "/media/" + name]
+        for attempt in range(1, 4):
+            try:
+                subprocess.run(argv, check=True, capture_output=True, timeout=120)
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as err:
+                transient = isinstance(err, subprocess.TimeoutExpired) or err.returncode in (10, 12, 30, 35, 255)
+                save(record, {"media": name, "attempts": attempt, "status":"upload_failed", "model_request_sent":False, "retryable":transient})
+                if not transient or attempt == 3:
+                    raise RuntimeError(f"upload_failed before model dispatch: {name}") from err
+                time.sleep(attempt)
+            else:
+                if record.exists():
+                    save(record, {"media": name, "attempts": attempt, "status":"upload_recovered", "model_request_sent":False})
+                return
+
     def _send(self, key, engine, prompt, media, tools, limit, history):
         from media_tools import read, save, sha
 
         folder = self.root / "ledger" / key
         folder.mkdir(parents=True, exist_ok=True)
+        batch_budget = self.judge_budget if engine == "qwen" else self.batch_budget
         names = []
         for f in media:
             name = sha(f) + f.suffix
@@ -197,20 +238,12 @@ class Gateway:
                     name not in self.uploaded
                     and not (folder / "response.json").exists()
                 ):
-                    subprocess.run(
-                        [
-                            self.sync,
-                            str(f.resolve(strict=True)),
-                            self.host + ":" + self.dest + "/media/" + name,
-                        ],
-                        check=True,
-                        capture_output=True,
-                    )
+                    self.upload_media(f, name, folder)
                     self.uploaded.add(name)
         for n in range(4):
             suffix = "" if n == 0 else "-retry" + str(n)
             req = {
-                "key": key + suffix,
+                "key": self.namespace + "-" + key + suffix,
                 "engine": engine,
                 "prompt": prompt,
                 "tools": list(tools),
@@ -230,11 +263,15 @@ class Gateway:
             request = folder / ("request" + suffix + ".json")
             result = folder / ("response" + suffix + ".json")
             if request.exists():
-                assert read(request) == req
+                recorded = read(request)
+                if recorded["key"] == key + suffix:
+                    req["key"] = recorded["key"]  # carry an existing receipt across upgrades
+                if recorded != req:
+                    raise ValueError("idempotency_conflict: local request inputs changed: " + key)
             else:
                 save(request, req)
             if not result.exists():
-                if budget:
+                if budget or batch_budget:
                     # Text byte bound and a conservative media allowance; unresolved attempts keep the reservation.
                     from media_tools import inspect
 
@@ -263,7 +300,15 @@ class Gateway:
 
                     unsent = folder / ("not-sent" + suffix + ".json")
                     try:
-                        budget.reserve(req["key"], estimate)
+                        if budget:
+                            budget.reserve(req["key"], estimate)
+                        if batch_budget:
+                            try:
+                                batch_budget.reserve(req["key"], estimate)
+                            except BudgetExceeded:
+                                if budget:
+                                    budget.cancel_unsent(req["key"])
+                                raise
                     except BudgetExceeded as error:
                         save(
                             unsent,
@@ -281,13 +326,16 @@ class Gateway:
                         "MONTAGE_REMOTE_PYTHON", "../../.venv/bin/python"
                     )
                     command = f"cd {shlex.quote(self.dest)} && PYTHONPATH={shlex.quote(package)} {shlex.quote(interpreter)} model_request.py"
-                    run = subprocess.run(
-                        [self.remote, command],
-                        input=json.dumps(req, ensure_ascii=False),
-                        capture_output=True,
-                        text=True,
-                        timeout=480,
-                    )
+                    try:
+                        run = subprocess.run(
+                            [self.remote, command],
+                            input=json.dumps(req, ensure_ascii=False),
+                            capture_output=True,
+                            text=True,
+                            timeout=480,
+                        )
+                    except subprocess.TimeoutExpired as error:
+                        raise RuntimeError(f"provider_unknown {req['key']}: response timeout, resume with the same receipt key") from error
                     if run.returncode:
                         note = run.stderr[-700:]
                         if (
@@ -298,9 +346,11 @@ class Gateway:
                         raise RuntimeError(f"provider_unknown {req['key']}: {note}")
                     save(result, json.loads(run.stdout))
             response = read(result)["response"]
-            if budget:
+            for account in (budget, batch_budget):
+                if not account:
+                    continue
                 usage = response.get("usage", {}).get("total_tokens")
-                budget.settle(
+                account.settle(
                     req["key"],
                     usage,
                     "received" if usage is not None else "unknown_usage",

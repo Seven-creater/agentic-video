@@ -62,7 +62,8 @@ def scene_rows(rows, slots):
 
 
 def review_cast(folder, version, reference, cuts_total, ask, motion=False, cast=None):
-    scenes = [s for s in reference["scenes"] if s["kind"] == "main"]
+    groups = main_groups(reference)
+    scenes = [s for s in reference["scenes"] if s["id"] in groups]
     film = folder / f"v{version}.mp4"
     slots = {}
     for s in scenes:
@@ -154,7 +155,6 @@ def review_cast(folder, version, reference, cuts_total, ask, motion=False, cast=
         validate=validate,
     )
     visual["scenes"] = scene_rows(visual["scenes"], slots)
-    groups = main_groups(reference)
     observed = {
         r["id"]: [
             a["look"] for a in r["partners"] if a["look"] not in ("未知", "?", "不明")

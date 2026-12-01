@@ -5,6 +5,7 @@ from action_io import checked_json
 from concurrent.futures import ThreadPoolExecutor
 from media_tools import read, save, sha
 from model_request import Gateway
+from task_context import experience_packet
 
 root = Path(os.environ["SELECTION_RUN_DIR"])
 catalog_file = Path(os.environ["VIDEO_CATALOG"])
@@ -33,7 +34,7 @@ def brief(film):
 
 
 intro = (
-    "你是唯一的剪辑师，为重新配制参考对白挑可组合的动画素材。发言顺序和关系由参考给出，原素材可以完全是另一件事；"
+    "你是唯一的剪辑师，按参考实际的对白、叙述或视觉段落挑可组合的动画素材。发言顺序和关系由参考给出，原素材可以完全是另一件事；"
     "角色外观可以另选，参考切段数不是必须找的地点数。可以靠配音、反打与重排；不必逐字找动作或情绪。"
     "主要关系优先，无法取证写不确定。编号 s 开头的素材目录与参考内部场次是两个命名空间。参考工作记录 "
 )
@@ -48,6 +49,7 @@ def nominate(job):
     q = (
         intro
         + compact(brief(film))
+        + compact(experience_packet("scene", brief(film), {}))
         + " 本页场景目录 "
         + compact(rows)
         + (
@@ -101,6 +103,8 @@ def branch(job):
         '合理的不同拍法均可。输出 JSON {"picks":[{"id":"实际窗口号","use":"叙事用途；哪位参考人物用哪个动画外观扮演","evidence":"依据与疑点"}],'
         '"gap":"如果缺素材，说清还缺什么；够用可写够用"}。选1至4个不同窗口。'
     )
+    q += compact(experience_packet("scene", brief(film),
+                                   {k: catalog["windows"][k] for k in windows}))
     wins = ask(
         f"{film}-{grp}-windows",
         q,

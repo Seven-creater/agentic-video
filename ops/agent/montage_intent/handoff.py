@@ -16,6 +16,7 @@ def reference_record(record):
             "scenes",
             "turns",
             "checks",
+            "review_receipts",
             "beats",
             "voice",
             "summary",

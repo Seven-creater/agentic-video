@@ -4,7 +4,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 import fcntl
 import json
-from omni_story.agent.tool_contract import call_receipts, parse_call, parse_record
+from omni_story.agent.tool_contract import Rejected, call_receipts, parse_call, parse_record
 from media_tools import save
 
 
@@ -98,8 +98,10 @@ def native_action(
     batch_searches=False,
     batch_reviews=False,
     split_observation=None,
+    text_only_repairs=False,
 ):
     history = list(history)
+    retry_without_media = False
     draft = (pending or {}).get("draft")
     revision = (pending or {}).get("draft_revision", 0)
     for attempt in range(attempts):
@@ -147,13 +149,14 @@ def native_action(
             offered.append(
                 fn(
                     "amend_draft",
-                    "仅修改上一份草稿指定刀，编号从1起、绑定revision。replace_with中end是整部片的绝对帧，不是刀长或素材结束帧。一刀可拆并。",
+                    "仅修改上一份草稿指定刀，编号从1起、绑定revision。replace_with中end是整部片的绝对帧；若工具提供frames也可只用刀长。一刀可拆并。",
                     {"revision": {"type": "integer"}, "changes": changes},
                 )
             )
         tag = key if attempt == 0 else f"{key}-fix{attempt}"
         answer = gateway.call(
-            tag, "glm", prompt, media, tools=offered, limit=limit, history=history
+            tag, "glm", prompt, () if retry_without_media else media,
+            tools=offered, limit=limit, history=history
         )
         choice = answer["choices"][0]
         msg = choice["message"]
@@ -233,8 +236,12 @@ def native_action(
                 verify(name, args)
             return name, args, msg
         except (ValueError, KeyError, TypeError, AssertionError) as error:
+            retry_without_media = text_only_repairs and (
+                isinstance(error, (Rejected, json.JSONDecodeError)) or str(error).startswith(("stale_draft", "not_offered:"))
+            )
             receipt = {
                 "executed": False,
+                "next_media": "reuse_text_observations" if retry_without_media else "retain_media",
                 "error": str(error),
                 "issues": getattr(error, "issues", []),
                 "draft_revision": revision,

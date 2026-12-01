@@ -15,7 +15,10 @@ def reference_roles(reference):
     participants = {
         turn[field]
         for turn in reference.get("turns", [])
-        if isinstance(turn, dict)
+        if isinstance(turn, dict) and turn.get("mode") != "narration"
+        and (not any(s.get("mode") for s in reference.get("scenes", [])) or
+             any(s["id"] == turn.get("scene") and (s.get("mode") == "dialogue" or
+                 turn.get("speaker") in s.get("people", [])) for s in reference["scenes"]))
         for field in ("speaker", "listener")
         if isinstance(turn.get(field), str)
     }
@@ -23,7 +26,7 @@ def reference_roles(reference):
 
 
 def validate_bindings(roles, sources, allowed=(), required=()):
-    if not isinstance(roles, list) or not roles:
+    if not isinstance(roles, list) or (required and not roles):
         raise ValueError("请列出本版采用的角色绑定")
     seen = set()
     for row in roles:
@@ -193,6 +196,11 @@ def edit_from_endpoints(rows, total, sources):
             pos = None
             continue
         end, start, source = row.get("end"), row.get("start"), row.get("source")
+        if "frames" in row:
+            if "end" in row or type(row["frames"]) is not int or row["frames"] <= 0:
+                errors.append({"row":index, "error":"use positive frames or absolute end, never both"})
+            elif pos is not None:
+                end = pos + row["frames"]
         if (
             type(end) is not int
             or not 0 < end <= total

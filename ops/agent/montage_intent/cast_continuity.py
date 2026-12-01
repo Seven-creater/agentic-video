@@ -10,13 +10,16 @@ def main_groups(reference):
         return {}
     groups = {}
     for scene in reference.get("scenes", []):
-        if scene.get("kind") != "main":
+        if scene.get("kind") != "main" or scene.get("mode") in ("narration","visual"):
             continue
         people = list(dict.fromkeys(p for p in scene["people"] if p != "?"))
+        turns = [t for t in reference.get("turns", []) if t.get("scene") == scene["id"]]
+        if scene.get("mode") in ("mixed", "unknown") and not any(t.get("mode") == "dialogue" for t in turns):
+            continue
         dialogue = {
             turn.get(key)
-            for turn in reference.get("turns", [])
-            if turn.get("scene") == scene["id"]
+            for turn in turns
+            if turn.get("mode") not in ("narration", "unknown")
             for key in ("speaker", "listener")
         }
         speaking_pair = [p for p in people if p in dialogue]
@@ -39,6 +42,16 @@ def catalog_pairs(windows):
 
 def window_search(windows, actors, query, offset=0, limit=12):
     terms = set(re.findall(r"(?=([\u3400-\u9fff]{2}))", query.lower()))
+    known = {actor for item in windows.values() for actor in item["people"]}
+    unknown = sorted(set(actors)-known)
+    if unknown:
+        # Keep exact results separate. Alternative windows may be inspected, never auto-selected.
+        fallback = window_search(windows,[a for a in actors if a in known],query,offset,limit)
+        nearby = sorted({a for hit in fallback["windows"].values() for a in hit["people"]})
+        return {"total":0,"offset":offset,"windows":{},"status":"unknown_catalog_actor",
+                "unmatched":unknown,"available_labels_in_suggestions":nearby,
+                "suggested_windows":fallback["windows"],"alternative_total":fallback["total"],
+                "hint":"actors 需填库内标签。剧情角色ID不等于目录标签。可点看建议窗、自选上列标签，或清空actors按外观词搜。"}
     rows = []
     wanted = set(actors)
     for k, item in windows.items():
@@ -86,7 +99,7 @@ def search_memory(events, windows, pool, cuts):
             continue
         for q in queries:
             key = (tuple(q["actors"]), q["query"], q["offset"])
-            hits = window_search(windows, **q)
+            hits = window_search(windows, q["actors"], q["query"], q["offset"])
             candidates = hits["windows"]
             seen_queries[key] = {
                 "query": q,
@@ -101,7 +114,7 @@ def search_memory(events, windows, pool, cuts):
 def parallel_search(windows, queries):
     return {
         "individual_results": {
-            q["id"]: window_search(windows, **q["args"]) for q in queries
+            q["id"]: window_search(windows, q["args"]["actors"], q["args"]["query"], q["args"]["offset"]) for q in queries
         }
     }
 

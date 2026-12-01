@@ -39,6 +39,11 @@ class RequestBudget:
                 )
             db.commit()
 
+    def cancel_unsent(self, key):
+        with closing(self.connect()) as db:
+            db.execute("DELETE FROM attempts WHERE scope=? AND key=? AND status='pending'",
+                       (self.scope, key))
+
     def snapshot(self):
         with closing(self.connect()) as db:
             count, known, reserve, unknown = db.execute(

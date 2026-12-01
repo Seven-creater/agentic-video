@@ -17,6 +17,13 @@ from selection_trial import (
     reference_roles,
 )
 from start import r, gw, lib, prefix, ask
+from task_context import (
+    narrative,
+    experience_packet,
+    pinned,
+    decision_experience,
+    used_facts,
+)
 from cast_continuity import (
     main_groups,
     shared_roles,
@@ -69,7 +76,9 @@ def source_overlaps(cuts, sources):
     return issues
 
 
-def read_window(folder, version, sources, cues, left, right, silent, ask_json, tag):
+def read_window(
+    folder, version, sources, cues, left, right, silent, ask_json, tag, story=None
+):
     film = folder / f"v{version}.mp4"
     clip = folder / (tag + ".mp4")
     proxy_fps = 30 if right - left < 3 else 10
@@ -93,10 +102,12 @@ def read_window(folder, version, sources, cues, left, right, silent, ask_json, t
     }
     msg = (
         "只看本段实际成片。按编号说明可辨识的说者或未知、同伴和画面依据。允许反应镜。"
-        "报告显著动作是否从头重复和搭档交接是否清楚。本段首帧为0，30帧每秒。依据请在下表对应句子的片段内帧范围中选，左右端分别含和不含。"
+        "报告显著动作是否从头重复，以及实际出现的事件或人物关系是否清楚。本段首帧为0，30帧每秒。依据请在下表对应句子的片段内帧范围中选，左右端分别含和不含。"
         '输出 {"lines":[{"n":句号,"who":"外观或未知","evidence":"具体所见","out":[起,止]}],"issues":"问题及位置或无"}。'
         + compact(
             {
+                "任务形态": (story or {}).get("scenes", []),
+                "口径": "画外音或纯画面区间，who 可填画外音或无画内发言者。按画面叙事举证。",
                 "clip_frames": right - left,
                 "fps": 30,
                 "silent": silent,
@@ -297,7 +308,9 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
     check_ensemble = bool(shared_roles(groups))
     handoff = common["windows"] if isinstance(common.get("windows"), dict) else {}
     proof = handoff.get("proof", [])
+    story = narrative(common["reference"])
     context = {
+        "narrative": story,
         "reference": common["reference"],
         "selected_cast_evidence": proof,
         "source_windows_already_inspected": handoff.get("viewed_windows", {}),
@@ -318,6 +331,9 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
         "clock": cues,
         "clock_sha": sha(Path(os.environ["DIALOGUE_CLOCK"])),
     }
+    snap = pinned()
+    if snap is not None:
+        contract["experience_sha"] = snap["sha256"]
     stored = folder / "state.json"
     if stored.exists():
         state = read(stored)
@@ -427,15 +443,21 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
     def request(tag, question, media=(), limit=1600, validate=None):
         return ask(label + "-" + tag, question, media, limit, validate)
 
-    for step in range(len(state["events"]), 24):
+    for step in range(len(state["events"]), int(os.environ.get("EDIT_STEP_LIMIT", 24))):
         version = state["version"]
         oldcuts = state["cuts"]
         version_key = {"version": {"type": "integer", "enum": [version]}}
         source = {"type": "string", "enum": list(pool)}
         row = {
             "type": "object",
-            "properties": {"source": source, "start": I, "end": I},
-            "required": ["source", "start", "end"],
+            "properties": {
+                "source": source,
+                "start": I,
+                "end": I,
+                "frames": {"type": "integer", "minimum": 1},
+            },
+            "required": ["source", "start"],
+            "oneOf": [{"required": ["end"]}, {"required": ["frames"]}],
             "additionalProperties": False,
         }
         cuts = {"type": "array", "items": row}
@@ -454,7 +476,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
         cast = {
             "type": "array",
             "items": binding,
-            "minItems": 1,
+            "minItems": int(bool(speakers)),
             "description": "对话中每个参考角色一行，一人一个贯穿全片的外观及源帧证据；未找到可写未知并说明。配角按需列出。",
         }
         segments = {
@@ -473,7 +495,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
         }
         edit = fn(
             "submit_timeline",
-            "创建或重排完整时间线，end 是成片绝对结束帧且不含，start 是素材内起帧。",
+            "创建或重排完整时间线。每刀填 frames（刀长）或 end（成片绝对结束帧，不含），二选一。start 是素材内起帧。",
             {"cast": cast, "cuts": cuts, "reason": S},
         )
         anchor = {
@@ -598,6 +620,9 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             supplement_pages, supplement_frames = recently_added_frames(
                 folder / "candidate-sheets", state["events"], pool
             )
+        experience = experience_packet(
+            "dialogue", common["reference"], {k: lib["windows"][k] for k in pool}
+        )
         basis = {
             **(
                 {
@@ -636,18 +661,21 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             )
             if check_ensemble and oldcuts
             else [],
-            "素材足够性决策": "先判断缺的是同一演员和新搭档的可见互动，还是已有互动仅剪点不准。检查素材池实看记录；全库支持按演员找具体窗口。依据不足时可补看或说明缺口。",
+            "素材足够性决策": "按当前叙事段判断。若池内镜头已够可直接用；回库请针对现有画面无法表达的具体缺口。人物是否延续或更换以参考为准。",
+            "经验": decision_experience(experience, schemas),
             "逐句复看": [
                 {v["n"]: v["who"] for v in review["observed"]["lines"]}
                 for review in state["reviews"]
                 if review["version"] == version
             ][-5:],
+            "尚缺逐帧证据的句": pending,
+            "停止依据": "区间检出和跨场判断可能漏检；结合已看成片、实际缺口和成本，自主决定是否提交。",
             "本轮预算": gw.budgets[prefix + "-" + label + "-"].snapshot(),
             "成本说明": "每次决策至少1次模型请求，看片通常再用1次；试剪最多3次新看片。已有素材可以直接首剪，保留带声复看与停止的额度。",
             "重用源帧供判断": source_overlaps(oldcuts, pool),
         }
         msg = (
-            "你是唯一剪辑师，固定原对白。优先让观众明白谁问谁答、人物怎样延续，允许反应镜。按当前状态自行选择搜、试、剪、看或停，台词情绪可以由配音完成。"
+            "你是唯一剪辑师，固定原音。对白优先让观众认出说者和回应，画外叙述或纯画面用镜头表达事件，保留参考的表达方式。按当前状态自行选择搜、试、剪、看或停，台词情绪可以由配音完成。"
             + compact(basis)
         )
         packet = folder / f"input-step-{step}.json"
@@ -666,25 +694,19 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             if name == "submit_timeline":
                 validate_bindings(args["cast"], pool, role_ids, speakers)
                 edit_from_endpoints(args["cuts"], total, pool)
-            elif (
-                name == "finish"
-                and args["status"] == "complete"
-                and check_ensemble
-                and not (state.get("ensemble") or {}).get("feasible_from_visible_pairs")
-            ):
-                raise ValueError(
-                    "当前版跨场交谈人物尚未核实。可用已有素材重组、补搜、再核对或带缺口停止。"
-                )
             elif name == "recast_or_recut_trial":
                 validate_bindings(args["cast"], pool, role_ids)
                 trial_cuts(args, pool)
             elif (
                 name == "finish"
                 and args["status"] == "complete"
-                and (version < 0 or pending)
+                and (
+                    version < 0
+                    or not any(r["version"] == version for r in state["reviews"])
+                )
             ):
                 raise ValueError(
-                    f"当前版 {version} 待带声核对句号 {pending}；可补看或带缺口结束"
+                    f"当前版 {version} 没有成片复看回执。可看片或带缺口结束"
                 )
             elif name in ("look_current", "patch_timeline"):
                 if not 0 <= args["left"] < args["right"] <= total:
@@ -723,6 +745,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 batch_inspections=True,
                 batch_searches=True,
                 batch_reviews=True,
+                text_only_repairs=True,
             )
         except BudgetExceeded as err:
             state.update(status="budget", gap=str(err))
@@ -991,6 +1014,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                             q["silent"],
                             request,
                             tag,
+                            story,
                         )
                         state["reviews"].append(result)
                         replies[job["id"]] = result
@@ -1015,6 +1039,15 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             receipt = {"executed": False, "error": str(err)}
         except (ValueError, KeyError) as err:
             receipt = {"executed": False, "error": str(err)}
+        if experience:
+            cited = list(args.get("experience_refs", []))
+            for collection in ("inspections", "queries", "reads"):
+                for subcall in args.get(collection, []):
+                    cited.extend(subcall["args"].get("experience_refs", []))
+            receipt["cited_experience"] = list(dict.fromkeys(cited))
+            receipt["source_fact_frames"] = used_facts(experience, state["cuts"])
+            if name == "recast_or_recut_trial":
+                receipt["trial_fact_frames"] = used_facts(experience, args["anchors"])
         state["events"].append(
             {
                 "tool": name,

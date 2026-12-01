@@ -1,0 +1,326 @@
+"""Read source and anonymous output separately after freezing. Unverifiable answers remain unknown."""
+
+import argparse
+from math import isfinite
+from pathlib import Path
+
+from action_io import compact
+from media_tools import audio_hash, ff, inspect, proxy, read, save, sha
+from model_request import Gateway
+from omni_story.agent.tool_contract import parse_record
+
+
+def scene_read(raw):
+    record = parse_record(raw["choices"][0])
+    scenes = record["scenes"]
+    if (
+        not isinstance(record["retelling"], str)
+        or not isinstance(scenes, list)
+        or not scenes
+    ):
+        raise ValueError("missing free retelling or scene evidence")
+    for s in scenes:
+        if (
+            not isinstance(s.get("people"), list)
+            or not all(isinstance(p, str) and p for p in s["people"])
+            or not s.get("evidence")
+            or type(s.get("start_s")) not in (int, float)
+            or not isfinite(s["start_s"])
+            or s["start_s"] < 0
+        ):
+            raise ValueError("invalid scene observation")
+    if any(a["start_s"] >= b["start_s"] for a, b in zip(scenes, scenes[1:])):
+        raise ValueError("scene observations must be ordered in time")
+    record["visible_continuity"] = [
+        sorted((set(a["people"]) & set(b["people"])) - {"?", "未知"})
+        for a, b in zip(scenes, scenes[1:])
+    ]
+    return record
+
+
+def observed(gate, folder, key, prompt, path):
+    response = gate.call(key, "qwen", prompt, [path], limit=2300)
+    try:
+        result = {"status": "observed", "observation": scene_read(response)}
+    except (ValueError, KeyError, TypeError) as exc:
+        result = {"status": "unknown", "why": str(exc)}
+    result.update(media_sha=sha(path), tokens=response["usage"]["total_tokens"])
+    save(folder / (key + ".json"), result)
+    return result
+
+
+def judge_proxy(source, target, silent):
+    proxy(source, target, silent)
+    if target.stat().st_size * 4 // 3 < 9_900_000:
+        return
+    streams = inspect(source)
+    seconds = float(next(s["duration"] for s in streams if s["codec_type"] == "video"))
+    audio_bps = (
+        0
+        if silent
+        else int(
+            next(s for s in streams if s["codec_type"] == "audio").get("bit_rate")
+            or 160000
+        )
+    )
+    video_bps = int(7_000_000 * 8 / seconds - audio_bps)
+    if video_bps <= 0:
+        raise ValueError("locked audio alone exceeds inline evaluator limit")
+    ff(
+        "-i",
+        source,
+        "-vf",
+        "fps=12,scale=640:360",
+        *(["-an"] if silent else ["-c:a", "copy"]),
+        "-c:v",
+        "libx264",
+        "-b:v",
+        video_bps,
+        "-maxrate",
+        video_bps,
+        "-bufsize",
+        video_bps,
+        "-threads",
+        2,
+        target,
+    )
+    if target.stat().st_size * 4 // 3 >= 10_000_000:
+        raise ValueError("judge proxy exceeds inline limit")
+
+
+def blind_cues(clock):
+    """Expose only times. ASR text, production casting, cuts and inferred owners stay hidden."""
+    rows = clock["lines"]
+    if not rows:
+        return []
+    return [
+        {
+            "id": i + 1,
+            "a": round(rows[i]["out"][0] / clock["fps"], 3),
+            "b": round(rows[i]["out"][1] / clock["fps"], 3),
+        }
+        for i in sorted({0, len(rows) // 2, len(rows) - 1})
+    ]
+
+
+def compare_cues(rows, reads, ids, conflict):
+    observations = {}
+    for mode in ("source", "sound"):
+        raw = reads[mode].get("observation", {}).get("cue_observations", [])
+        observations[mode] = (
+            {
+                i: [r for r in raw if isinstance(r, dict) and r.get("id") == i]
+                for i in ids
+            }
+            if isinstance(raw, list)
+            else {}
+        )
+    result = []
+    for i in ids:
+        pair = [observations[k].get(i, []) for k in ("source", "sound")]
+        matches = (
+            [r for r in rows if isinstance(r, dict) and r.get("id") == i]
+            if isinstance(rows, list)
+            else []
+        )
+        if any(len(r) != 1 for r in pair) or len(matches) != 1:
+            result.append(
+                {"id": i, "status": "unknown", "why": "缺少独立可比的单项观察"}
+            )
+            continue
+        before, after = [r[0] for r in pair]
+        r = matches[0]
+        if before.get("kind") in ("narration", "silent") and not conflict:
+            status = "na"
+        elif (
+            conflict
+            or before.get("kind") != "dialogue"
+            or after.get("kind") not in ("dialogue", "narration", "silent")
+            or not all(v.get("evidence") for v in (before, after))
+            or not r.get("why")
+            or r.get("status") not in ("pass", "fail", "unknown")
+        ):
+            status = "unknown"
+        else:
+            status = r["status"]
+        result.append(
+            {
+                "id": i,
+                "status": status,
+                "why": r.get("why"),
+                "reference": before,
+                "film": after,
+            }
+        )
+    return result
+
+
+def run(root, reference, clock=None):
+    outcome = read(root / "outcome.json")
+    final = outcome["final"]
+    film = Path(final["file"])
+    if sha(film) != final["sha256"] or read(root / "episode.json")["reference"] != sha(
+        reference
+    ):
+        raise ValueError("frozen input mismatch")
+    anchors = []
+    if clock is not None:
+        if sha(clock) != read(root / "episode.json")["timing"]["clock"]:
+            raise ValueError("blind timeline differs from frozen audio clock")
+        anchors = blind_cues(read(clock))
+    folder = (
+        root
+        / "independent-eval"
+        / (
+            sha(film)[:16]
+            + "-"
+            + sha(reference)[:12]
+            + ("-cues-" + sha(clock)[:12] if clock is not None else "-audio3")
+        )
+    )
+    folder.mkdir(parents=True, exist_ok=True)
+    gate = Gateway(folder)
+    longest = max(
+        float(next(s["duration"] for s in inspect(p) if s["codec_type"] == "video"))
+        for p in (film, reference)
+    )
+    gate.set_budget("eval-", 5, max(100000, int(longest * 1024) + 100000))
+    prompt = (
+        "先自由复述实际内容，逐场记录，不预设人数、换人或对白。按外观给可辨人物取稳定短名；不确定写?。"
+        "带声时注明画内对白、画外叙述或音乐，能认出发言者才记。只报告看到的动作重播及其正片时间。"
+        '另外独立填 heard_speech 为 yes/no/unknown，mode 为 dialogue/narration/visual/mixed/unknown。has_interaction、on_screen_dialogue 单独填 yes/no/unknown，画外旁白不算画内对白。返回 JSON {"retelling":"自由复述","heard_speech":"yes或no或unknown","mode":"实际表达形式","has_interaction":"yes/no/unknown","on_screen_dialogue":"yes/no/unknown","scenes":[{"start_s":0,"people":["可见人物短名"],'
+        '"evidence":"可见的动作与关系","speech":"说者以及实际听到的内容或未知"}],"uncertain":"疑点"}。'
+    )
+    reads = {}
+    for key, path, silent in [
+        ("source", reference, False),
+        ("silent", film, True),
+        ("sound", film, False),
+    ]:
+        media = folder / (key + ".mp4")
+        if not media.exists():
+            judge_proxy(path, media, silent)
+        cue_prompt = ""
+        if anchors and not silent:
+            cue_prompt = (
+                "对这些时段各独立填 cue_observations:[{id,kind:dialogue/narration/silent/unknown,appearance:说者外观或未知,role:在场景的功能或未知,evidence:实际听见看见什么}]。同段多人交替请列出。"
+                + compact(anchors)
+            )
+        reads[key] = observed(gate, folder, "eval-" + key, prompt + cue_prompt, media)
+    same_audio = audio_hash(folder / "source.mp4") == audio_hash(folder / "sound.mp4")
+    heard = [
+        reads[k].get("observation", {}).get("heard_speech", "unknown")
+        for k in ("source", "sound")
+    ]
+    conflict = same_audio and (
+        heard[0] != heard[1] or any(x not in ("yes", "no") for x in heard)
+    )
+    control = {
+        "identical_encoded_audio": same_audio,
+        "independent_speech_answers": heard,
+        "audio_observation_conflict": conflict,
+    }
+    if any(x["status"] != "observed" for x in reads.values()):
+        verdict = {"status": "unknown", "why": "至少一份独立观察不可用"}
+    else:
+        question = (
+            "冻结后对下面三份独立观察做比对。允许演员外观、道具、情绪和取景替换。"
+            "按参考的表达形式判断内容和关系。旁白不考察画内口型；单场不考察跨场换人。"
+            "不得把推测当作证据。自由复述、人物列表或声画判断互相冲突的项目必须填unknown。"
+            '返回 {items:[{dimension:"story/relationship/speaker/replay",status:"pass/fail/unknown/na",'
+            'evidence:"引用参考与成片的观察并说明依据"}]}，四项各一次。'
+            + compact(
+                {
+                    "媒体实测": control,
+                    "三份独立复述": {k: v["observation"] for k, v in reads.items()},
+                }
+            )
+            + "原声指纹一致时不得以漏听台词判定没有配音。若声画感知冲突，受影响项填unknown。"
+        )
+        if anchors:
+            question += "另外返回 cue_scores:[{id,status:pass/fail/unknown/na,why:依据}]。比较同一时段独立辨认的人物在对白中的作用，允许演员外观更换；配音相同或脸在画面本身不能证明归属。证据不足填unknown。"
+        # Qwen's bridge accepts a single video; give the actual sound film again for adjudication.
+        answer = gate.call(
+            "eval-adjudicate", "qwen", question, [folder / "sound.mp4"], limit=1700
+        )
+        try:
+            verdict = parse_record(answer["choices"][0])
+            items = verdict["items"]
+            if (
+                len(items) != 4
+                or {i["dimension"] for i in items}
+                != {"story", "relationship", "speaker", "replay"}
+                or any(
+                    i["status"] not in {"pass", "fail", "unknown", "na"}
+                    or not i.get("evidence")
+                    for i in items
+                )
+            ):
+                raise ValueError("invalid rubric")
+            mode = reads["source"]["observation"].get("mode")
+            source_read = reads["source"]["observation"]
+            for item in items:
+                if (
+                    item["dimension"] == "relationship"
+                    and source_read.get("has_interaction") == "no"
+                ):
+                    item.update(status="na", evidence="独立参考复述没有人物互动要求")
+                elif item["dimension"] == "speaker" and (
+                    mode in ("narration", "visual")
+                    or source_read.get("on_screen_dialogue") == "no"
+                ):
+                    item.update(
+                        status="na",
+                        evidence="参考为画外叙述或视觉表现，无画内对白说者要求",
+                    )
+                elif conflict and item["dimension"] in ("speaker", "story"):
+                    item.update(
+                        status="unknown",
+                        evidence="相同音轨在独立复述中出现不一致，需另核声画叙事。原判 "
+                        + item["evidence"],
+                    )
+            if anchors:
+                comparisons = compare_cues(
+                    verdict.get("cue_scores", []),
+                    reads,
+                    [a["id"] for a in anchors],
+                    conflict,
+                )
+                verdict["cue_scores"] = comparisons
+                speaker = next(i for i in items if i["dimension"] == "speaker")
+                if speaker["status"] == "pass" and any(
+                    r["status"] in ("unknown", "fail") for r in comparisons
+                ):
+                    speaker.update(
+                        status="unknown",
+                        evidence="整片判过与分段独立观察不一致，须复核",
+                    )
+            verdict["status"] = (
+                "needs_review"
+                if any(i["status"] == "unknown" for i in items)
+                else "rated"
+            )
+        except (KeyError, ValueError, TypeError) as e:
+            verdict = {"status": "unknown", "why": str(e)}
+    save(
+        folder / "result.json",
+        {
+            "film_sha": sha(film),
+            "reference_sha": sha(reference),
+            "reads": reads,
+            "judge": "qwen3.8-omni-flash",
+            "audio_control": control,
+            "blind_cue_times": anchors,
+            "verdict": verdict,
+        },
+    )
+    return verdict
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("reference", type=Path)
+    parser.add_argument("--clock", type=Path)
+    args = parser.parse_args()
+    run(args.root, args.reference, args.clock)

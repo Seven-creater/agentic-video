@@ -22,10 +22,10 @@ CHECK = (
 BASE = '输出 story（一句话）、beats（按顺序写关系和依据）、voice（按时间记录主要问答，注明说者和对象）。格式有弹性。'
 STRUCT = (
     '输出 cast、scenes、turns 三个数组。cast 每项含 id、look（稳定外观/声音标志）；'
-    'scenes 每项含 id、a、b、kind（main/insert/other）、people（角色id数组）、'
+    'scenes 每项含 id、a、b、mode（dialogue/narration/visual/mixed/unknown）、kind（main/insert/other）、people（角色id数组）、'
     'goal（观众应看懂什么）、evidence（可复看依据）、flex（可由配音或替代画面承担的细节）。'
-    '主要对话对象变化应能读出，插镜单列，场次数自定。turns 每项含 a、b、scene（场次id）、'
-    'text、speaker、listener（角色id或?）、evidence（归属依据或为何未知）。按主要发言顺序写，'
+    '按原参考逐场注明 mode 为 dialogue、narration、visual 或 mixed；画面没有发言时 turns 可为空，没有人物时 cast 可为空。同地、同一组人物的连续对话请归同一叙事场，逐句归属写进turns；正反打本身不是换场。场次与角色id及引用请统一用非空字符串。主要对话对象变化应能读出，插镜单列，场次数自定。turns 每项含 a、b、scene（场次id）、'
+    'text、mode（dialogue或narration或unknown；字幕本身不能确定画内说者）、speaker、listener（角色id或?）、evidence（归属依据或为何未知）。按主要发言顺序写，'
     '长片可合并同一人的连续话，保住关键问答和转折。秒数用数字。不要求每句拍说者。'
 )
 TOKEN_LIMIT = 4600
@@ -47,7 +47,17 @@ def normalize_record(obj, mode, duration):
     # The 4 fps proxy's last image may extend one sampling interval past the audio.
     edits = []
     if mode == 'structured':
+        # Numeric IDs sometimes arrive as a number in turns and a string in scenes.
+        # Canonicalize types only. Missing references and ID collisions still fail validation.
+        for field, keys in (('cast', ('id',)), ('scenes', ('id',)), ('turns', ('scene','speaker','listener'))):
+            for i, row in enumerate(obj[field]):
+                for key in keys:
+                    if type(row.get(key)) is int:
+                        row[key] = str(row[key])
+                        edits.append([field,i,key,'numeric-id'])
         for item in obj['scenes']:
+            if isinstance(item.get('people'), list):
+                item['people'] = [str(p) if type(p) is int else p for p in item['people']]
             flexible = item.get('flex')
             if isinstance(flexible, list) and all(isinstance(x,str) for x in flexible):
                 item['flex'] = '、'.join(flexible)
@@ -65,7 +75,11 @@ def normalize_record(obj, mode, duration):
     return edits
 
 
-def validate(obj, mode, duration):
+class MissingObservation(ValueError):
+    pass
+
+
+def validate(obj, mode, duration, *, require_modes=False):
     checks = obj['checks']
     if not isinstance(checks, list) or len(checks) > 2:
         raise ValueError('checks 应为0到2项')
@@ -78,7 +92,7 @@ def validate(obj, mode, duration):
             raise ValueError('摘要、关系和对白记录不能为空')
         return
     for key in ('cast','scenes','turns'):
-        if not isinstance(obj[key],list) or not obj[key]:
+        if not isinstance(obj[key],list) or (key == 'scenes' and not obj[key]):
             raise ValueError(key+' 需要非空数组')
     def identifiers(rows):
         ids = {v['id'] for v in rows if isinstance(v.get('id'),str) and v['id'].strip() and v['id'] != '?'}
@@ -92,15 +106,22 @@ def validate(obj, mode, duration):
             raise ValueError('缺稳定外观/声线说明')
     for s in obj['scenes']:
         check_interval(s, duration)
+        if s.get("mode", "unknown") not in ("unknown","dialogue","mixed","visual","narration"):
+            raise ValueError("场景 mode 无效")
         if s['kind'] not in ('main','insert','other') or not isinstance(s['people'],list) or set(s['people'])-people-{'?'}:
             raise ValueError('场次类别或角色引用错误')
         if any(not isinstance(s.get(k),str) or not s[k].strip() for k in ('goal','evidence','flex')):
             raise ValueError('逐场需要目标、证据和可替代项')
+    if require_modes:
+        missing = [s["id"] for s in obj["scenes"] if "mode" not in s]
+        invalid = [i for i,t in enumerate(obj["turns"]) if t.get("mode") not in ("dialogue","narration","unknown")]
+        if missing or invalid:
+            raise MissingObservation(f"缺逐场或逐句表达形式。场次 {missing}，发言序号 {invalid}。对照原片补 mode；看不出可填 unknown。")
     seen_turns=set()
     for t in obj['turns']:
         check_interval(t, duration)
         if t['scene'] not in scenes or any(t[k] not in people|{'?'} for k in ('speaker','listener')):
-            raise ValueError('发言引用了无效场次或演员')
+            raise ValueError(f'发言引用无效：scene={t.get("scene")!r}, speaker={t.get("speaker")!r}, listener={t.get("listener")!r}；允许场次 {sorted(scenes)}，角色 {sorted(people)} 或 ?')
         if any(not isinstance(t.get(k),str) or not t[k].strip() for k in ('text','evidence')):
             raise ValueError('对白缺少内容或归属证据')
         identity=(t['scene'],t['a'],t['b'],t['text'].strip())
@@ -110,17 +131,21 @@ def validate(obj, mode, duration):
 
 def query(gateway, key, prompt, media, mode, duration):
     error = ''
+    need_media = True
     for attempt in range(2):
-        ans = gateway.call(key + ('-format' if attempt else ''), 'glm', prompt+error, media, limit=TOKEN_LIMIT)
+        tag = key + ('-format' if attempt else '')
+        ans = gateway.call(tag, 'glm', prompt+error, media if need_media else [], limit=TOKEN_LIMIT)
         choice = ans['choices'][0]
         try:
             from omni_story.agent.tool_contract import parse_record
             obj = parse_record(choice)
             transforms = normalize_record(obj, mode, duration)
-            validate(obj, mode, duration)
+            validate(obj, mode, duration, require_modes=True)
             return {'record':obj,'accepted':True,'format_retry':attempt,'normalizations':transforms}
         except (KeyError,ValueError,AttributeError,TypeError) as exc:
-            error = ' 上次未执行。草稿 '+str(choice['message'].get('content') or '')+' 校验 '+str(exc)+'。修正所报项。'
+            need_media = isinstance(exc, MissingObservation) or choice.get('finish_reason') == 'length'
+            save(gateway.root / 'ledger' / tag / 'rejected.json', {'error':str(exc),'finish_reason':choice.get('finish_reason')})
+            error = ' 上次未执行。只修复格式或无效引用，其他有依据的观察保留。草稿 '+str(choice['message'].get('content') or '')+' 校验 '+str(exc)+'。修正所报项。'
     return {'record':None,'accepted':False,'error':error}
 
 

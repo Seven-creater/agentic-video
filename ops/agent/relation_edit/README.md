@@ -51,3 +51,32 @@ python ops/agent/relation_edit/dialogue_blind.py "$EDIT_RUN_DIR"
 制作 GLM 先结合原参考、固定声轨核对对白，再从池内逐帧提取卡通嘴部轮廓，检查开闭动作、演员身份、遮挡和大动作。全画面另做一次不告知目标说者的辨认。剪辑工具接受句号和一或多个口型片段；同一句可以组合多个短段，原地讲话可循环，最后一段可以用到该句结束。渲染后在成片重查同一演员的开闭，分别保留逐帧结果和全画面说者判断。字幕出现、一次张嘴、逐帧有变化各有不同含义。使用原片对齐配音和 30 fps 卡通源窗；其他画风未验证。
 
 `dialogue-state.json`、`dialogue-frozen.json` 和 `ledger/` 可核对实际决定、停止原因和费用。若旧版尚有未验台词，可显式加 `--recheck-dialogue` 从原时间线和账本继续。制作请求和 token 上限由 `SPEECH_REQUEST_LIMIT`、`SPEECH_TOKEN_LIMIT` 控制。独立盲评读取冻结指纹；短句按原速播放，再附上同一目标区间的顺序实帧，保留读不出的结果。
+
+## 批测前检查与单片生产
+
+清单以模板编号为键。每项含 `reference`、`reference_sha256`、`asr`、`audio`、`range`，以及可选的 `clock` 路径。默认时钟文件在清单同目录的 `片号-clock.json`。原声时钟可用 `audio_clock.py` 从指纹匹配的参考转写建立。以下示例在配置好素材目录和媒体服务器的环境中执行。
+
+```sh
+python ops/agent/relation_edit/preflight.py "$MANIFEST" "$CHECK_REPORT"
+python ops/agent/relation_edit/run_case.py "$MANIFEST" "$FILM" "$BATCH_DIR" \
+    --max-calls "$PRODUCTION_CALLS" --max-tokens "$PRODUCTION_TOKENS" \
+    --judge-calls "$JUDGE_CALLS" --judge-tokens "$JUDGE_TOKENS" --evaluate
+```
+
+预检逐条核对参考、转写、音轨、配音时钟与范围，不调用模型。第二条命令只跑指定片号。同批次目录保存总预算，每条片有自己的本地账本，远端请求名绑定持久化的运行身份。同一命令重启按阶段产物指纹继续。供应商状态未知时保留预占与原请求身份。输出包括 `episode.json`、`outcome.json`、`metrics.json` 及各阶段账本。批次总额与每片阶段额度同时生效，评测单列。
+
+制作 GLM 自选参考中值得重看的位置，交接时保留实际读过的片段指纹和仍存疑的内容。根据参考的画内对白、画外音和视觉段落决定是否进入对白重剪。生产入口允许 GLM 在对白重剪中回库、核实源窗、修改、局部复看或停止。固定素材专项可继续用前述 `--dialogue-pass`，默认锁池。检出口型轮廓之外还会比对实际渲染出的三个嘴部姿势，并保留说者归属与动作重复证据。作品状态分别记录主动交付、主动报缺和预算冻结。
+
+冻结后评审单独读取原参考、静音成片和带声成片。各次自由复述互相隔离。比对时使用实际音轨指纹校准听觉判断，存在矛盾的项目留待复核，无画内对白时说者项可以不适用。
+
+## 跨片记忆和 Skill
+
+`experience_release.py freeze` 从已有经验注册表选择基线、稳定或候选轨道，固定素材索引、开发片来源及记录版本。指定 `--memory` 启用素材事实，`--candidate-id` 可只替换一条候选 Skill。把输出用 `run_case.py --experience 包路径` 传入。工作状态、搜索记录与断点始终属于本片。跨片事实按原素材指纹和时间区间匹配，制作回执能区分模型主动引用、试剪覆盖和正式时间线覆盖。
+
+现有 `ops/agent/propose_skill.py` 从开发片的复核反馈生成候选。生成和对照都在独立实验里运行。用 `experience_release.py qualify STORE BASE_PACKET CANDIDATE_PACKET REPORT --pair 基线运行目录 候选运行目录 ...` 检查同输入、同策略的冻结结果。默认发布条件为至少两条不同且独立于训练片的成对结果、已评分维度无退步、质量有提高或总制作 token 降低。未能独立判定、有人重新打开、预算中断或候选版本已变时保留原稳定版。门槛只用于决定是否自动发布候选，生产和模块消融可分别运行。
+
+### 固定批次与断点
+
+整批入口为 `python ops/agent/relation_edit/run_batch.py "$MANIFEST" "$BATCH_DIR" --limits "$GLM_CALLS" "$GLM_TOKENS" "$JUDGE_CALLS" "$JUDGE_TOKENS" --evaluate`。可重复传 `--film` 指定专项范围。首次启动保存各片原声范围、指纹、片序、素材库、代码、经验和配额。重启使用同一命令和目录，单片失败的日志及已完成片的冻结结果都保留。按计划选用片号，调参用过的片单列。
+
+冻结后的带声参考和带声成片各自独立回答原声时钟的首、中、末转写区间。评审只收到时间，先自由辨认，再比对说话人在故事中的作用。ASR 粗分段可以跨句，三段抽查仅覆盖列出的区间。声画判断矛盾、观测缺失或归属不明时保留未知。短句嘴部复核可另用逐句专项。

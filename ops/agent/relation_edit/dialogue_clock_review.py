@@ -5,7 +5,9 @@ from dialogue_loop import board, indexed_frames
 from media_tools import ff, save
 
 
-def reconcile(gateway, folder, reference, audio, total, draft, clock, actors):
+def reconcile(
+    gateway, folder, reference, audio, total, draft, clock, actors, narrative=None
+):
     ref_dub = folder / "reference-with-locked-dub.mp4"
     ff(
         "-i",
@@ -34,12 +36,13 @@ def reconcile(gateway, folder, reference, audio, total, draft, clock, actors):
     prompt = (
         "你在制作前核对剧本。看原片画面、原字幕、固定配音。把真正说出的中文发言按同一人的一口气整理成台词及成片30fps区间。"
         "旧ASR时钟可能把停顿算进发言、漏了后半句话或跨说者，上一轮的推测可能错。检查最后一句到全片末尾。"
-        "保留一句有意义的发言（允许停顿），明显的沉默/纯插镜不要计入时长。有争议用?。"
+        "只登记剧情人物实际要出镜讲话的句子，画外叙述、歌词和纯动作跳过；没有适用对白可返回空数组。保留一句有意义的发言（允许停顿），明显的沉默/纯插镜不要计入时长。有争议用?。"
         "字幕只能辅助，谁在说不能仅凭切到哪张脸。统计口型时会用你给的帧段；说完的静默请剔除，尽可能给准确的起止。"
         '按顺序 JSON {"lines":[{"out":[开始帧,结束帧不含],"role":"角色ID或?","heard":"实际中文台词","why":"具体依据或存疑"}],"uncertain":"还有哪些没把握"}。'
         + compact(
             {
                 "全片帧数": total,
+                "叙事结构": narrative,
                 "角色": actors,
                 "ASR": clock,
                 "上轮按ASR区间观察": draft,
@@ -49,7 +52,7 @@ def reconcile(gateway, folder, reference, audio, total, draft, clock, actors):
 
     def valid(v):
         end = 0
-        if not isinstance(v.get("lines"), list) or not v["lines"]:
+        if not isinstance(v.get("lines"), list):
             raise ValueError("需要已核对白")
         for item in v["lines"]:
             a, b = item["out"]

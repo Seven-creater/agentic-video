@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import hashlib
 import argparse
 import json
 import random
@@ -63,12 +64,16 @@ def run(parent):
         str(i): {"sha": sha(f), "version": f.stem, "line": n}
         for i, (f, n) in enumerate(pairs)
     }
-    fingerprint = sha(new)[:12]
-    dest = folder / (fingerprint + "-targetframes")
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            [sha(old), sha(new), clock, "observation-v2"], sort_keys=True
+        ).encode()
+    ).hexdigest()[:20]
+    dest = folder / (fingerprint + "-observations-v2")
     dest.mkdir(exist_ok=True)
     save(dest / "freeze.json", mapping)
     gateway = Gateway(dest)
-    prefix = "mouth-judge-targetframes-" + fingerprint + "-"
+    prefix = "mouth-judge-observations-v2-" + fingerprint + "-"
     gateway.set_budget(prefix, len(pairs) + 4, 150000)
 
     def check(job):
@@ -80,15 +85,15 @@ def run(parent):
         if n:
             extract_line(film, clock[n - 1]["out"], path)
             msg = (
-                "开头是原速带声短句，片尾是同一句画面按从左到右、从上到下排列的九帧截图，结尾静音。谁的嘴有可辨的张开/闭合？只按画面写角色头顶、耳朵和颜色。"
-                "没有独立证据写未知，不要猜。其他人也明显动嘴或明显重复动作请记下。"
-                '中文 JSON {"actor":"主要动嘴者外观或未知","motion":"可见开闭/未见/不清","other":"其他动嘴者或无","seam":"是否有突兀重复","why":"证据"}。'
+                "开头是原速带声短句，片尾是同一句画面按从左到右、从上到下排列的九帧截图，结尾静音。谁的嘴有可辨的张开/闭合？按可见外观描述。"
+                "没有独立证据写未知，不要猜。九帧图只用于认人和嘴部观察。"
+                '中文 JSON {"actor":"主要动嘴者外观或未知","motion":"可见开闭/未见/不清","other":"其他动嘴者或无","why":"证据"}。'
             )
         else:
             proxy(film, path, True)
             msg = (
-                "这条无声成片中，前后是谁和谁互动，留下的是谁？开头或中途是否有突兀跳动？"
-                '中文 JSON {"plot":"经过","actor":"跨场的人或未知","seam":"重放情况","why":"所见依据"}。'
+                "只凭这条无声成片自由复述发生了什么。按时间列出每段可见人物。只在原速正片中报告重复动作的位置。"
+                '中文 JSON {"plot":"经过","people_by_scene":"各段可见者或未知","seam":"重放情况","why":"所见依据"}。'
             )
         raw = gateway.call(prefix + str(i), "qwen", msg, [path], limit=1000)
         msg = (

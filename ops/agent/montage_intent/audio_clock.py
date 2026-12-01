@@ -34,7 +34,7 @@ def check_clock(audio, clock):
             raise ValueError(f"cue {i}: 重叠或超出原声")
         previous = b
         intervals.append([a, b])
-    if not intervals:
+    if not intervals and not clock.get("no_transcribed_speech"):
         raise ValueError("clock_without_cues")
     return total, intervals
 
@@ -104,6 +104,7 @@ def transfer(source, asr, dub, out):
         "asr_sha256": sha(asr),
         "origin": "参考ASR段，经对应固定音轨逐秒波形对齐。仅辅助定位，可能漏词和误听。",
         "alignment_checks": checks,
+        "no_transcribed_speech": not spec["segments"],
         "lines": [
             {
                 "out": [round(v["source_start_s"] * 30), round(v["source_end_s"] * 30)],
