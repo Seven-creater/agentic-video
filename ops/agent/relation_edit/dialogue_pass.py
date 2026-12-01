@@ -62,8 +62,14 @@ def dialogue_gaps(scores, focus, witnesses, line_reviews=()):
         reaction = review.get("use") == "reaction" and review.get(
             "attributed_role"
         ) == row.get("role")
+        credited_review = (
+            review.get("use") in ("speaker", "reaction")
+            and review.get("attributed_role") == row.get("role")
+            and row.get("role") not in (None, "?")
+        )
         if (
-            review.get("restart") == "visible"
+            (view.get("uncovered", 0) and not credited_review)
+            or review.get("restart") == "visible"
             or view["conflict"]
             or (
                 not reaction

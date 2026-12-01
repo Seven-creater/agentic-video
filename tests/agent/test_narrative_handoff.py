@@ -493,3 +493,33 @@ def test_single_lead_visual_transition_reports_actual_time_of_other_scene_witnes
     first, second = timeline_coverage(ref, proof, cuts)
     assert first["other_scene_anchors_used_here"][0]["output_frame"] == 40
     assert not second["other_scene_anchors_used_here"]
+
+
+def test_small_confirmed_subspan_does_not_qualify_the_whole_spoken_line():
+    scores = [{"line": 1, "role": "p", "expected_frames": 0}]
+    focus = [{"line": 1, "clear": 11, "conflict": 0, "uncovered": 129}]
+    assert dialogue_gaps(scores, focus, {"1": [{"output_frames": [87, 90, 94]}]}) == [1]
+    assert (
+        dialogue_gaps(
+            scores,
+            focus,
+            {"1": [{"output_frames": [87, 90, 94]}]},
+            [
+                {
+                    "line": 1,
+                    "use": "speaker",
+                    "attributed_role": "p",
+                    "restart": "natural",
+                }
+            ],
+        )
+        == []
+    )
+
+
+def test_qwen_invalid_media_fails_before_opening_ledger():
+    from model_request import Gateway
+
+    gateway = object.__new__(Gateway)
+    with pytest.raises(ValueError, match="未发出请求"):
+        gateway.call("trial", "qwen", "review", [Path("a.mp4"), Path("b.mp4")])

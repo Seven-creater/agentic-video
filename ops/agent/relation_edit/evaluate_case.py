@@ -194,8 +194,44 @@ def check_restarts(gate, folder, film, runs):
         "原地持续讲话的嘴部变化可以自然重复。JSON observations数组，每项 id=从1起的片号，"
         "motion=natural/visible_restart/unknown，evidence=实际看到了什么。"
     )
+    key, attachment = "eval-motion-excerpts", clips[0]
+    if len(clips) > 1:
+        attachment = folder / "anonymous-motion-joined.mp4"
+        args = [arg for clip in clips for arg in ("-i", clip)]
+        inputs = "".join(f"[{i}:v]" for i in range(len(clips)))
+        ff(
+            *args,
+            "-filter_complex",
+            f"{inputs}concat=n={len(clips)}:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-an",
+            "-threads",
+            2,
+            attachment,
+        )
+        boundaries, offset = [], 0
+        for i, clip in enumerate(clips, 1):
+            length = int(
+                next(
+                    s["nb_frames"] for s in inspect(clip) if s["codec_type"] == "video"
+                )
+            )
+            boundaries.append(
+                {
+                    "id": i,
+                    "start_s": round(offset / 30, 3),
+                    "end_s": round((offset + length) / 30, 3),
+                }
+            )
+            offset += length
+        prompt += (
+            "一份连续附件，按以下局部时码分别判断；跨样本边界的切换不算动作重启。"
+            + compact(boundaries)
+        )
+        key = "eval-motion-joined"
     try:
-        raw = gate.call("eval-motion-excerpts", "qwen", prompt, clips, limit=1200)
+        raw = gate.call(key, "qwen", prompt, [attachment], limit=1200)
         rows = parse_record(raw["choices"][0])["observations"]
         if (
             not isinstance(rows, list)

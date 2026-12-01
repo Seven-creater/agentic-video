@@ -211,6 +211,10 @@ class Gateway:
     def call(self, key, engine, prompt, media=(), tools=(), limit=1500, history=()):
         from contextlib import ExitStack
 
+        if engine == "qwen" and (
+            len(media) != 1 or Path(media[0]).suffix.lower() != ".mp4" or tools
+        ):
+            raise ValueError("Qwen 评测接口要求单个 MP4 附件且无工具；未发出请求")
         folder = self.root / "ledger" / key
         folder.mkdir(parents=True, exist_ok=True)
         with ExitStack() as stack:
