@@ -1,5 +1,6 @@
 """Search full source descriptions, inspect continuous originals and transfer source-only observations."""
 import argparse
+import json
 from collections import Counter, defaultdict
 import math
 import os
@@ -118,6 +119,51 @@ def observe(gw,key,path,duration):
     return checked_json(gw,key,OBS+f" 时长 {duration:.2f} 秒。",valid,[path],limit=1650,attempts=2)
 
 
+def frozen_source_memory(folder, state):
+    """Publish verified observations after stop. Whole-clip facts can survive a malformed event table."""
+    contract = state["contract"]
+    if not state.get("end"):
+        raise ValueError("源观察要在选材冻结后发布")
+    attempted = defaultdict(list)
+    for i, event in enumerate(state["events"]):
+        if event["tool"] == "watch_source" and event["result"].get("seen"):
+            attempted[event["result"]["seen"]].append(i)
+    cards = []
+    for key, view in state["watched"].items():
+        card = {k: view[k] for k in ("windows", "source_sha", "absolute", "duration")}
+        if "observation_error" not in view["facts"]:
+            cards.append(dict(card, facts=view["facts"]))
+            continue
+        fingerprint = sha(folder / view["clip"]) + ".mp4"
+        for i in attempted[key]:
+            recovered = False
+            for path in sorted((folder / "ledger").glob(f"pool-observe-{i}*/response.json")):
+                if not (path.parent.name == f"pool-observe-{i}" or path.parent.name.startswith(f"pool-observe-{i}-fix")):
+                    continue
+                req = read(path.with_name("request.json"))
+                if (req["media"] != [fingerprint] or req.get("history") or req.get("tools")
+                        or not req["prompt"].startswith(OBS)):
+                    continue
+                choices = read(path)["response"].get("choices", [])
+                if not choices or choices[0].get("finish_reason") != "stop":
+                    continue
+                try:
+                    reply = json.loads(choices[0]["message"].get("content") or "")
+                except (TypeError, ValueError):
+                    continue
+                names = ("place", "actors", "interaction", "limits")
+                if not isinstance(reply, dict) or not all(isinstance(reply.get(k), str) and reply[k].strip() for k in names):
+                    continue
+                summary = {k: reply[k] for k in names}
+                summary["evidence_scope"] = "整段观察；事件时间表未通过校验，具体可用部分须回看。"
+                cards.append(dict(card, facts=summary))
+                recovered = True
+                break
+            if recovered:
+                break
+    return {"catalog_sha": contract["catalog"], "reference_sha": contract["reference"], "facts": cards}
+
+
 def dialogue_shape(ref):
     """Preserve the relationship graph and turn clock; source casting is open for this diagnostic."""
     people = {}
@@ -200,9 +246,7 @@ def run(folder, catalog_path, reference, memory=None):
             state["events"].append(event);save(path,state)
         if not state["end"]:state["end"]={"status":"steps","reason":"达到共同的最大步数"}
         state.setdefault("stopped_at",time.time());save(path,state)
-        snapshot={"catalog_sha":catalog_sha,"reference_sha":sha(reference),"facts":[
-            {k:v[k] for k in ("windows","source_sha","absolute","duration","facts")} for v in state["watched"].values() if "observation_error" not in v["facts"]]}
-        save(folder/"source-memory.json",snapshot)
+        save(folder/"source-memory.json",frozen_source_memory(folder,state))
         for j,pick in enumerate(state["end"].get("picks",[]),1):
             record=state["watched"][pick["seen"]];a=record["absolute"][0]
             extract(folder,record["source"],a+pick["a"],a+pick["b"],f"原片{j:02d}",False)
