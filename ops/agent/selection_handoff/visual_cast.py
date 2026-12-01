@@ -135,12 +135,25 @@ def choose(gateway, root, film, group, reference, catalog):
         if e["tool"] == "inspect_windows":
             active = e["args"]["ids"]
             look(active)
-        for result in (
-            e["receipt"].get("individual_results", {"one": e["receipt"]}).values()
-        ):
+        children = e["receipt"].get("individual_results", {"one": e["receipt"]})
+        for result in children.values():
             results.update(result.get("windows", {}))
-            if result.get("shown_frames"):
-                active = list(result["shown_frames"])
+        if e["tool"] in ("parallel_search", "search_windows"):
+            # Older receipts contain per-child frames. Recover live preview order from
+            # each child's top two hits, even when both children contained the same window.
+            restored = e.get(
+                "active_preview",
+                list(
+                    dict.fromkeys(
+                        k
+                        for child in children.values()
+                        for k in list(child.get("windows", {}))[:2]
+                        if k in child.get("shown_frames", {})
+                    )
+                )[:4],
+            )
+            if restored:
+                active = restored
                 look(active)
     if events:
         if events[-1].get("repair_history"):
@@ -172,7 +185,7 @@ def choose(gateway, root, film, group, reference, catalog):
         found = receipt.get("individual_results", {"one": receipt})
         sample = list(
             dict.fromkeys(
-                k for result in found.values() for k in list(result["windows"])[:2]
+                k for result in found.values() for k in list(result.get("windows",{}))[:2]
             )
         )
         if sample:
@@ -180,7 +193,7 @@ def choose(gateway, root, film, group, reference, catalog):
             viewed = look(sample)
             for result in found.values():
                 result["shown_frames"] = {
-                    k: v for k, v in viewed.items() if k in result["windows"]
+                    k: v for k, v in viewed.items() if k in result.get("windows",{})
                 }
         return sample
 
@@ -373,6 +386,7 @@ def choose(gateway, root, film, group, reference, catalog):
                 "args": args,
                 "receipt": receipt,
                 "message": {"tool_calls": msg["tool_calls"]},
+                "active_preview": list(active),
             }
         )
         save(folder / "ensemble-events.json", events)

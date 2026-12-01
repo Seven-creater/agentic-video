@@ -126,8 +126,13 @@ def validate(obj, mode, duration, *, require_modes=False):
         if missing or invalid:
             raise MissingObservation(f"缺逐场或逐句表达形式。场次 {missing}，发言序号 {invalid}。对照原片补 mode；看不出可填 unknown。")
     seen_turns=set()
-    for t in obj['turns']:
-        check_interval(t, duration)
+    for i, t in enumerate(obj["turns"]):
+        try:
+            check_interval(t, duration)
+        except (KeyError, ValueError) as error:
+            raise ValueError(
+                f"turns[{i}].a/b 实收 {t.get('a')!r}, {t.get('b')!r}。应填 ASR 或源画面支持的绝对起止秒数；人物编号写 speaker/listener。{error}"
+            ) from error
         if t['scene'] not in scenes or any(t[k] not in people|{'?'} for k in ('speaker','listener')):
             raise ValueError(f'发言引用无效：scene={t.get("scene")!r}, speaker={t.get("speaker")!r}, listener={t.get("listener")!r}；允许场次 {sorted(scenes)}，角色 {sorted(people)} 或 ?')
         if any(not isinstance(t.get(k),str) or not t[k].strip() for k in ('text','evidence')):
@@ -155,9 +160,35 @@ def check_narrative_cast(obj):
             raise ValueError("narrative_role 引用须直接指向代表角色，避免循环或多跳")
     for scene in obj["scenes"]:
         roles = [cast[k]["narrative_role"] for k in set(scene["people"]) if k in cast]
-        if any(n > 1 for k, n in Counter(roles).items() if k != "?"):
+        shared = {k for k, n in Counter(roles).items() if k != "?" and n > 1}
+        for target in shared:
+            identities = {
+                k for k in scene["people"] if k in cast and cast[k]["narrative_role"] == target
+            }
+            appearances = scene.get("appearance_spans", [])
+            if not isinstance(appearances, list) or not all(isinstance(s, dict) for s in appearances):
+                raise ValueError(f"场次 {scene['id']} 的 appearance_spans 需要带时码和外观证据的对象数组")
+            spans = [span for span in appearances if span.get("id") in identities]
+            if (
+                {span["id"] for span in spans} == identities
+                and all(
+                    type(span.get("a")) in (int, float)
+                    and type(span.get("b")) in (int, float)
+                    and scene["a"] <= span["a"] < span["b"] <= scene["b"]
+                    and isinstance(span.get("visible"), str)
+                    and span["visible"].strip()
+                    for span in spans
+                )
+                and not any(
+                    one["id"] != two["id"]
+                    and max(one["a"], two["a"]) < min(one["b"], two["b"])
+                    for one in spans
+                    for two in spans
+                )
+            ):
+                continue
             raise ValueError(
-                f"场次 {scene['id']} 的不同在场人物合并成同一角色，请复核人物交接"
+                f"场次 {scene['id']} 的不同在场人物合并成同一角色，请复核人物交接。若是交替出现的同人造型，在场段补 appearance_spans 数组，每项 id,a,b,visible，给出不同造型互不重叠的原秒与实帧依据。"
             )
     for turn in obj.get("turns", []):
         a, b = turn["speaker"], turn["listener"]
@@ -187,7 +218,7 @@ def query(gateway, key, prompt, media, mode, duration):
                 check_narrative_cast(obj)
             return {'record':obj,'accepted':True,'format_retry':attempt,'normalizations':transforms}
         except (KeyError,ValueError,AttributeError,TypeError) as exc:
-            need_media = isinstance(exc, MissingObservation) or choice.get('finish_reason') == 'length'
+            need_media = isinstance(exc, MissingObservation) or choice.get('finish_reason') == 'length' or not choice['message'].get('content') or 'appearance_spans' in str(exc)
             save(gateway.root / 'ledger' / tag / 'rejected.json', {'error':str(exc),'finish_reason':choice.get('finish_reason')})
             error = ' 上次未执行。只修复格式或无效引用，其他有依据的观察保留。草稿 '+str(choice['message'].get('content') or '')+' 校验 '+str(exc)+'。修正所报项。'
     return {'record':None,'accepted':False,'error':error}

@@ -38,6 +38,7 @@ from cast_continuity import (
 )
 from media_tools import read, save, sha, ff, render, audio_hash, expand, subrows
 from request_budget import BudgetExceeded
+from model_request import MediaInputRejected
 from omni_story.agent.review_evidence import identified
 from omni_story.agent.tool_contract import call_receipts
 
@@ -1632,8 +1633,15 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                         )
                         state["reviews"].append(result)
                         replies[job["id"]] = result
-                    except (ValueError, BudgetExceeded) as error:
-                        replies[job["id"]] = {"executed": False, "error": str(error)}
+                    except (ValueError, BudgetExceeded, MediaInputRejected) as error:
+                        replies[job["id"]] = {
+                            "executed": False,
+                            "error": str(error),
+                            "version": version,
+                            "out": [q["left"], q["right"]],
+                            "observation_status": "failed",
+                            "same_request_replay_yields_new_evidence": False,
+                        }
                         if isinstance(error, BudgetExceeded):
                             state.update(status="budget", gap=str(error))
                 receipt = (

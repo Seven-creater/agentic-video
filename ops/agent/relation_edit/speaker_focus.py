@@ -6,6 +6,7 @@ from pathlib import Path
 
 from action_io import UnresolvedDraft, compact, fn, native_action
 from request_budget import BudgetExceeded
+from model_request import MediaInputRejected
 from dialogue_loop import board, indexed_frames
 from media_tools import read, save, sha
 
@@ -47,6 +48,14 @@ def observed_role(appearance, actors):
 def bind_observations(looks, actors):
     """Derive identities from the original visible labels, including older cached observations."""
     for row in looks.values():
+        if "observation_status" not in row:
+            row["observation_status"] = (
+                "failed"
+                if "observed_actor" not in row
+                and row.get("primary") == "?"
+                and ('"rule"' in row.get("why", "") or "预算不足" in row.get("why", ""))
+                else "observed"
+            )
         for label, role in (("observed_actor", "primary"), ("observed_other", "other")):
             if label in row:
                 row[role] = observed_role(row[label], actors)
@@ -123,9 +132,23 @@ def focus_read(gw, folder, slots, pool, actors):
                 limit=2100,
                 split_observation="describe_facing_speakers",
             )
-        except (BudgetExceeded, UnresolvedDraft) as err:
+        except (BudgetExceeded, UnresolvedDraft, MediaInputRejected) as err:
+            kind = "invalid_observation"
+            if isinstance(err, BudgetExceeded):
+                kind = "budget"
+            elif isinstance(err, MediaInputRejected):
+                kind = "media_input"
             result.update(
-                {k: {"primary": "?", "other": "?", "why": str(err)} for k in subset}
+                {
+                    k: {
+                        "primary": "?",
+                        "other": "?",
+                        "why": str(err),
+                        "observation_status": "failed",
+                        "failure_kind": kind,
+                    }
+                    for k in subset
+                }
             )
             continue
         looks = {}
@@ -133,6 +156,7 @@ def focus_read(gw, folder, slots, pool, actors):
             observation = args[f"image{i + 1}"]
             looks[k] = {
                 **observation,
+                "observation_status":"observed",
                 "observed_actor": observation["primary"],
                 "observed_other": observation["other"],
                 "primary": observed_role(observation["primary"], actors),

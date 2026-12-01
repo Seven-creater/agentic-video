@@ -1,6 +1,7 @@
 """Start a handoff from an actual reference file and a fingerprinted ASR for that file."""
 
 import argparse
+import math
 from pathlib import Path
 from media_tools import ff, read, save, sha
 from model_request import Gateway
@@ -54,11 +55,47 @@ def _prepare(root, film, source, asr_file):
     gw = Gateway(root)
     key = "fresh-" + film + "-reference"
     gw.set_budget(key, 4, max(85000, int(info["duration"] * 1024) + 45000))
+    media = [proxy]
+    if info["duration"] > 75:
+        from dialogue_loop import board, indexed_frames
+        from media_tools import inspect
+
+        stream = next(v for v in inspect(proxy) if v["codec_type"] == "video")
+        count = int(stream["nb_frames"])
+        # Absolute-time samples across the entire reference; uncertain transitions get AV rereads.
+        stride = max(12, math.ceil(count / 80))
+        indices = sorted(set([*range(0, count, stride), count - 1]))
+        media = []
+        for offset in range(0, len(indices), 16):
+            group = indices[offset : offset + 16]
+            path = folder / f"overview-{offset}.jpg"
+            board(
+                [
+                    (im, f"{n / 8:.2f}s")
+                    for n, im in zip(group, indexed_frames(proxy, group))
+                ],
+                path,
+                4,
+            )
+            media.append(path)
+        save(
+            folder / "overview-evidence.json",
+            {
+                "proxy_sha": sha(proxy),
+                "fps": 8,
+                "frames": indices,
+                "pages": [sha(path) for path in media],
+                "coverage_seconds": [0, info["duration"]],
+            },
+        )
+    question = COMMON + STRUCT + CHECK
+    if media != [proxy]:
+        question += "附件为按绝对秒标注的全片抽帧，ASR 可能出错。按主场分组保住人物交接和问答；未直接听证的说者可标?。挑最需要声音/连续运动核实的区间交给局部带声复读。简写理由，优先完成记录。"
     result = query(
         gw,
         key,
-        COMMON + STRUCT + CHECK + compact(info),
-        [proxy],
+        question + compact(info),
+        media,
         "structured",
         info["duration"],
     )

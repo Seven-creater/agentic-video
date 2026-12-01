@@ -42,6 +42,40 @@ def record_feedback(root, film_sha, text, span=None):
         return review
 
 
+def record_failure(root, destination):
+    """Retain reproducible run failures independently of viewer feedback and Skill promotion."""
+    outcome = read(root / "outcome.json")
+    if outcome.get("final", {}).get("file"):
+        raise ValueError("工程失败入口只收未交付运行，有成片反馈请绑定成片 SHA")
+    episode = read(root / "episode.json")
+    sources = {}
+    for pattern in (
+        "outcome.json",
+        "failures/*.json",
+        "**/ledger/*/rejected.json",
+        "**/ledger/*/not-sent*.json",
+        "selection/*/B/ensemble-events.json",
+        "edit/B/state.json",
+    ):
+        for path in root.glob(pattern):
+            sources[str(path.relative_to(root))] = sha(path)
+    row = {
+        "run": root.name,
+        "reference_sha": episode["reference"],
+        "outcome": outcome.get("status"),
+        "stage": outcome.get("stage"),
+        "policy": episode.get("policy"),
+        "evidence": sources,
+        "scope": "engineering_replay",
+        "review": "unrated",
+        "promotion": "none",
+    }
+    key = digest(row)
+    path = destination / (key + ".json")
+    save(path, row)
+    return path
+
+
 def freeze(store, library, catalog, donors, memory, track, out, candidate_id=None):
     if not donors:
         raise ValueError("provide donor reference files for provenance")
@@ -213,6 +247,9 @@ if __name__ == "__main__":
         "--track", choices=["baseline", "stable", "candidate"], default="stable"
     )
     feedback = sub.add_parser("feedback")
+    failure = sub.add_parser("failure-case")
+    failure.add_argument("root", type=Path)
+    failure.add_argument("destination",type=Path)
     feedback.add_argument("root", type=Path)
     feedback.add_argument("--film-sha", required=True)
     feedback.add_argument("--text", required=True)
@@ -222,7 +259,9 @@ if __name__ == "__main__":
         q.add_argument(arg, type=Path)
     q.add_argument("--pair", nargs=2, type=Path, action="append", required=True)
     args = parser.parse_args()
-    if args.action == "feedback":
+    if args.action == "failure-case":
+        print(record_failure(args.root, args.destination))
+    elif args.action == "feedback":
         record_feedback(args.root, args.film_sha, args.text, args.frames)
     elif args.action == "freeze":
         freeze(

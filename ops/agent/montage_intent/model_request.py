@@ -175,6 +175,33 @@ def worker():
         print(reply.read_text())
 
 
+class ProviderRejected(RuntimeError):
+    """A reply was recorded from the provider; replaying the same key will return it again."""
+
+
+class MediaInputRejected(ProviderRejected):
+    """A recorded provider rejection of this media input."""
+
+
+def provider_rejection(error, media):
+    detail = error.get("message", "")
+    if media and str(error.get("code")) == "400" and isinstance(detail, str):
+        try:
+            body = json.loads(detail)
+        except ValueError:
+            body = {}
+        cause = body.get("error", {}) if isinstance(body, dict) else {}
+        if (
+            isinstance(cause, dict)
+            and str(cause.get("code")) == "1210"
+            and re.search(
+                r"视频|图片|图像|video|image", str(cause.get("message")), re.IGNORECASE
+            )
+        ):
+            return MediaInputRejected(str(error)[:650])
+    return ProviderRejected(str(error)[:650])
+
+
 class Gateway:
     def __init__(self, root):
         from request_budget import RequestBudget
@@ -508,7 +535,7 @@ class Gateway:
                 return response
             error = response.get("error", {})
             if str(error.get("code")) not in ("429", "1302", "1305"):
-                raise RuntimeError(str(error)[:650])
+                raise provider_rejection(error, media)
             time.sleep(2 * (n + 1))
         raise RuntimeError("provider throttling persisted")
 

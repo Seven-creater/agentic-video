@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 
 from request_budget import BudgetExceeded
+from model_request import MediaInputRejected
 from action_io import (
     UnresolvedDraft,
     compact,
@@ -50,6 +51,7 @@ def use_full_frame_observations(slots, looks):
     for key, slot in slots.items():
         obs = looks.get(key, {})
         slot["primary"] = obs.get("primary", "?")
+        slot["observation_status"] = obs.get("observation_status","observed")
         slot["loopable"] = bool(
             slot["stable"] and obs.get("replay_motion") == "stationary_speech"
         )
@@ -96,6 +98,41 @@ def dialogue_stop(requested, gaps, replay_checks):
     }
 
 
+def slot_conflict(slot, role):
+    if slot.get("observation_status") == "failed":
+        return "全景观察没有成功，可重新看片或保留原镜"
+    if slot["actor"] != role:
+        return f"口型片段属于 {slot['actor']}，需要 {role}"
+    if slot.get("primary") not in (None, "?", role):
+        return f"全画面主要动嘴者为 {slot['primary']}，与 {role} 冲突，可改用其他证据或保留原镜"
+    return None
+
+
+def edit_capacity(lines, slots):
+    rows = []
+    for n, line in enumerate(lines, 1):
+        need = line["out"][1] - line["out"][0]
+        usable = {
+            k: s
+            for k, s in slots.items()
+            if not slot_conflict(s, line["role"]) and s["end"] > s["start"]
+        }
+        capacity = sum(s["end"] - s["start"] for s in usable.values())
+        available = (
+            need if any(s["loopable"] for s in usable.values()) else min(need, capacity)
+        )
+        rows.append(
+            {
+                "line": n,
+                "role": line["role"],
+                "slots": list(usable),
+                "usable_frames": available,
+                "missing_frames": need - available,
+            }
+        )
+    return rows
+
+
 def apply_lines(parent, lines, actions, slots, pool, total):
     """Only requested dialogue intervals change. Each returned frame maps back to a real source frame."""
     grouped = {}
@@ -129,14 +166,9 @@ def apply_lines(parent, lines, actions, slots, pool, total):
             if key not in slots:
                 raise ValueError(f"未知口型片段 {key}")
             slot = slots[key]
-            if slot["actor"] != line["role"]:
-                raise ValueError(
-                    f"句{idx + 1}需要 {line['role']}，口型片段 {key} 属于 {slot['actor']}"
-                )
-            if slot.get("primary") not in (None, "?", line["role"]):
-                raise ValueError(
-                    f"段 {key} 全画面主要动嘴者为 {slot['primary']}，与 {line['role']} 冲突，可改用其他证据或保留原镜"
-                )
+            conflict = slot_conflict(slot, line["role"])
+            if conflict:
+                raise ValueError(f"edits 句{idx + 1} 段 {key}: {conflict}")
             size = slot["end"] - slot["start"]
             default = need if idx2 == len(act["uses"]) - 1 else min(need, size)
             length = use.get("frames", default)
@@ -241,7 +273,7 @@ def review_changed_story(folder, parent, now, story, clock, gw):
                 "supported": not pending_scenes({"scenes": [scene]}, [review], version),
                 "review": review,
             }
-        except (ValueError, BudgetExceeded) as error:
+        except (ValueError, BudgetExceeded, MediaInputRejected) as error:
             findings[key] = {"supported": False, "out": [a, b], "error": str(error)}
     return {
         "film_sha": film_sha,
@@ -275,6 +307,9 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             "pool": {k: sha(Path(v["path"])) for k, v in pool.items()},
         }
         story = narrative(common["reference"])
+        menu_feedback = os.environ.get("EDIT_FEASIBILITY_FEEDBACK", "1") == "1"
+        observation_feedback = os.environ.get("EDIT_OBSERVATION_FEEDBACK", "1") == "1"
+        contract["decision_policy"] = [menu_feedback, observation_feedback]
         snap = pinned()
         if snap is not None:
             contract["experience_sha"] = snap["sha256"]
@@ -284,7 +319,18 @@ def run(parent, folder, reference, audio, timing, recheck=False):
         statefile = folder / "dialogue-state.json"
         if statefile.exists():
             now = read(statefile)
-            if now["contract"] != contract:
+            # Older frozen runs predate the feedback switches. Reading a verified
+            # deliverable is safe when every original input fingerprint matches.
+            old_contract = now["contract"]
+            passive_legacy_read = (
+                now["frozen"]
+                and not recheck
+                and (folder / "dialogue-frozen.json").is_file()
+                and "decision_policy" not in old_contract
+                and old_contract
+                == {k: v for k, v in contract.items() if k != "decision_policy"}
+            )
+            if old_contract != contract and not passive_legacy_read:
                 raise ValueError("运行输入已变")
             freeze = folder / "dialogue-frozen.json"
             if now["frozen"] and freeze.exists():
@@ -372,18 +418,16 @@ def run(parent, folder, reference, audio, timing, recheck=False):
         draft, observed = prepare(
             gw, evidence, pool, state["cast"], common["reference"], ref, bounds
         )
-        script = evidence / "dialogue-clock.json"
-        clock = (
-            read(script)
-            if script.exists()
-            else reconcile(
-                gw, evidence, ref, audio, total, draft, timing["lines"], actors, story
-            )
-        )
+        clock = reconcile(gw, evidence, ref, audio, total, draft, timing["lines"], actors, story, common["reference"])
         lines = clock["lines"]
         if not lines:
             shutil.copyfile(before, folder / "v0.mp4")
-            now.update(frozen=True, stop="not_applicable")
+            unresolved = [
+                k
+                for k, v in clock.get("coverage", {}).items()
+                if v["disposition"]["kind"] == "unresolved"
+            ]
+            now.update(frozen=True, stop="incomplete" if unresolved else "not_applicable")
             save(statefile, now)
             save(
                 folder / "dialogue-frozen.json",
@@ -391,8 +435,9 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     "file": str(folder / "v0.mp4"),
                     "sha256": sha(before),
                     "version": 0,
-                    "status": frozen.get("status"),
-                    "stop": "not_applicable",
+                    "status": "incomplete" if unresolved else frozen.get("status"),
+                    "stop": now["stop"],
+                    "unresolved_reference_turns": unresolved,
                     "pending": [],
                     "attribution": [],
                 },
@@ -433,6 +478,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 )
             save(inputs / "sources.json", pool)
         while not now["frozen"] and len(now["events"]) < now.get("step_limit", 8):
+            looks.update(now.get("retried_observations",{}))
             use_full_frame_observations(slot_map, looks)
             save(folder / "speech-slots.json", slot_map)
             version = now["version"]
@@ -502,10 +548,28 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 "重看当前版指定句的带声原速区间，保留真实帧范围。",
                 {"line": {"type": "integer", "minimum": 1, "maximum": len(lines)}},
             )
-            tools = ([apply] if slot_map else []) + [review, finish]
+            capacity = edit_capacity(lines, slot_map)
+            feasible = [row["line"] for row in capacity if row["missing_frames"] == 0]
+            if menu_feedback:
+                change["properties"]["line"]["enum"] = feasible
+                change["oneOf"] = [
+                    {"required": ["slot"], "not": {"required": ["uses"]}},
+                    {
+                        "required": ["uses"],
+                        "not": {
+                            "anyOf": [{"required": ["slot"]}, {"required": ["frames"]}]
+                        },
+                    },
+                ]
+            tools = ([apply] if (feasible if menu_feedback else slot_map) else []) + [review, finish]
 
             if open_library:
-                tools += tools_for_search(now.get("search_hits", []))
+                failed_sources = {
+                    s["source"]
+                    for s in slot_map.values()
+                    if s.get("observation_status") == "failed"
+                }
+                tools += tools_for_search(set(now.get("search_hits", [])) | failed_sources)
             transfer = (
                 experience_packet(
                     "dialogue",
@@ -616,7 +680,12 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     )
             for k, s in slot_map.items():
                 brief[k]["length"] = s["end"] - s["start"]
-                brief[k]["full_frame_primary"] = looks[k]
+                brief[k]["full_frame_primary"] = {
+                    key: value
+                    for key, value in looks[k].items()
+                    if observation_feedback
+                    or key not in ("observation_status", "failure_kind")
+                }
             restart_counts = []
             for line in lines:
                 replay = subrows(now["cuts"], *line["out"])
@@ -632,6 +701,27 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 + compact(
                     {
                         "当前版本": version,
+                        **(
+                            {
+                                "逐句可执行性": capacity,
+                                "可改句数": len(feasible),
+                                "上一步可改句数": now.get("previous_feasible"),
+                                "保留原镜可直接停止": True,
+                            }
+                            if menu_feedback
+                            else {}
+                        ),
+                        **(
+                            {
+                                "观察失败需重看": [
+                                    s
+                                    for s in brief
+                                    if slot_map[s].get("observation_status") == "failed"
+                                ]
+                            }
+                            if observation_feedback
+                            else {}
+                        ),
                         "实际连续重播的区间": repetitions,
                         "待原速核对重播的句": replay_checks,
                         "参考意图": story,
@@ -739,6 +829,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 save(statefile, now)
                 continue
             now.pop("pending_wire_key", None)
+            now["previous_feasible"] = len(feasible)
             now["seen_version"] = version
             if name == "search_windows":
                 receipt = window_search(
@@ -764,6 +855,22 @@ def run(parent, folder, reference, audio, timing, recheck=False):
 
                 def inspect_one(key):
                     if key in pool:
+                        retry_slots = {
+                            k: s
+                            for k, s in slot_map.items()
+                            if s["source"] == key
+                            and s.get("observation_status") == "failed"
+                        }
+                        if retry_slots:
+                            retry_dir = (
+                                evidence / f"reobserve-{i}-{key.replace(':', '_')}"
+                            )
+                            retry_dir.mkdir(exist_ok=True)
+                            looks.update(
+                                focus_read(gw, retry_dir, retry_slots, pool, actors)
+                            )
+                            use_full_frame_observations(slot_map, looks)
+                            now.setdefault("retried_observations",{}).update({k:looks[k] for k in retry_slots})
                         receipt = {
                             "source": key,
                             "cached": True,
@@ -782,15 +889,32 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                             receipt = {
                                 "source": key,
                                 "slots": list(info["slots"]),
-                                "observed": info["looks"],
+                                "observed": {
+                                    k: {
+                                        f: v
+                                        for f, v in ob.items()
+                                        if observation_feedback
+                                        or f
+                                        not in ("observation_status", "failure_kind")
+                                    }
+                                    for k, ob in info["looks"].items()
+                                },
                                 "source_sha": info["asset_sha"],
                             }
-                        except (BudgetExceeded, ValueError) as e:
+                        except (BudgetExceeded, ValueError, MediaInputRejected) as e:
                             receipt = {
                                 "executed": False,
                                 "error": str(e),
                                 "source": key,
                             }
+                    if observation_feedback and key in pool:
+                        failures = [
+                            k
+                            for k, s in slot_map.items()
+                            if s["source"] == key
+                            and looks.get(k, {}).get("observation_status") == "failed"
+                        ]
+                        receipt.update(observation_status="partial_failure" if failures else "observed",failed_slots=failures)
                     return receipt
 
                 if name.endswith("_batch"):
@@ -846,8 +970,15 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                         "attributed_role": observed_role(view["appearance"], actors),
                         **view,
                     }
-                except BudgetExceeded as e:
-                    receipt = {"executed": False, "error": str(e), "version": version}
+                except (BudgetExceeded, MediaInputRejected) as e:
+                    receipt = {
+                        "executed": False,
+                        "error": str(e),
+                        "version": version,
+                        "line": n,
+                        "out": [a, b],
+                        "observation_status": "failed",
+                    }
             elif name == "finish_dialogue":
                 gaps = dialogue_gaps(scores, focus, witnesses, current_line_reviews)
                 stop = dialogue_stop(args["status"], gaps, replay_checks)
@@ -964,7 +1095,19 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 "cuts": now["cuts"],
                 "story_review": story_review,
                 "attribution": final_focus,
-                "status": now.get("status", "incomplete"),
+                "status": (
+                    "incomplete"
+                    if any(
+                        v["disposition"]["kind"] == "unresolved"
+                        for v in clock.get("coverage", {}).values()
+                    )
+                    else now.get("status", "incomplete")
+                ),
+                "unresolved_reference_turns": [
+                    k
+                    for k, v in clock.get("coverage", {}).items()
+                    if v["disposition"]["kind"] == "unresolved"
+                ],
                 "model_requested_status": now.get("model_requested_status"),
                 "pending_replay_at_stop": now.get("pending_replay"),
                 "reason": now.get("reason"),
