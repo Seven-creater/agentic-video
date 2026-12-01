@@ -1,5 +1,6 @@
 """Preserve source evidence, report search provenance and validate candidate drafts."""
 
+from copy import deepcopy
 import math
 import re
 from collections import Counter
@@ -8,15 +9,38 @@ from omni_story.agent.footage import scene_fields as scene_fields
 
 
 def reference_record(record):
+    record = deepcopy(record)
+    people = record.get("cast", [])
+    if any("narrative_role" in p for p in people):
+        from reference_understanding import check_narrative_cast
+
+        check_narrative_cast(record)
+        mapping = {
+            p["id"]: (
+                p["narrative_role"]
+                if p.get("narrative_role") not in (None, "?")
+                else p["id"]
+            )
+            for p in people
+        }
+        record["observed_cast"] = people
+        record["cast"] = [p for p in people if mapping[p["id"]] == p["id"]]
+        for s in record["scenes"]:
+            s["people"] = list(dict.fromkeys(mapping.get(p, p) for p in s["people"]))
+        for t in record.get("turns", []):
+            for field in ("speaker", "listener"):
+                t[field] = mapping.get(t[field], t[field])
     return {
         k: record[k]
         for k in (
             "story",
             "cast",
+            "observed_cast",
             "scenes",
             "turns",
             "checks",
             "review_receipts",
+            "unannotated_source_seconds",
             "beats",
             "voice",
             "summary",
@@ -24,6 +48,20 @@ def reference_record(record):
         if k in record
     }
 
+
+def gap_scope(args, reference_scenes=()):
+    """Unselected comparisons remain readable, but cannot serve as selected source evidence."""
+    selected = {p["id"] for p in args["picks"]}
+    active = selected | {k.split(":")[0] for k in selected}
+    mentioned = set(re.findall(r"s\d+(?::\d+)?", args["gap"]))
+    reference_ids = mentioned & {str(scene["id"]) for scene in reference_scenes}
+    return {
+        "reference_scene_mentions": sorted(reference_ids),
+        "selected_windows": sorted(selected),
+        "selected_mentions": sorted(mentioned & active),
+        "outside_selection": sorted(mentioned - active - reference_ids),
+        "meaning": "未选引用只供回查，不计入已选角色、时长或动作的证据",
+    }
 
 
 def retrieve(scenes, query, previous=(), requested=(), limit=30):

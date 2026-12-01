@@ -21,12 +21,15 @@ CHECK = (
 )
 BASE = '输出 story（一句话）、beats（按顺序写关系和依据）、voice（按时间记录主要问答，注明说者和对象）。格式有弹性。'
 STRUCT = (
-    '输出 cast、scenes、turns 三个数组。cast 每项含 id、look（稳定外观/声音标志）；'
-    'scenes 每项含 id、a、b、mode（dialogue/narration/visual/mixed/unknown）、kind（main/insert/other）、people（角色id数组）、'
-    'goal（观众应看懂什么）、evidence（可复看依据）、flex（可由配音或替代画面承担的细节）。'
-    '按原参考逐场注明 mode 为 dialogue、narration、visual 或 mixed；画面没有发言时 turns 可为空，没有人物时 cast 可为空。同地、同一组人物的连续对话请归同一叙事场，逐句归属写进turns；正反打本身不是换场。场次与角色id及引用请统一用非空字符串。主要对话对象变化应能读出，插镜单列，场次数自定。turns 每项含 a、b、scene（场次id）、'
-    'text、mode（dialogue或narration或unknown；字幕本身不能确定画内说者）、speaker、listener（角色id或?）、evidence（归属依据或为何未知）。按主要发言顺序写，'
-    '长片可合并同一人的连续话，保住关键问答和转折。秒数用数字。不要求每句拍说者。'
+    "输出 cast、scenes、turns 三个数组。cast 每项含 id、look（可见外观/声线）、narrative_role、casting_evidence。"
+    "narrative_role 是改编中应贯穿的剧情角色：填自己或已列的一个角色ID，确实无法判断填?。"
+    "分别判断真人外观是否可证、故事上谁承接谁。换装、遮脸或替身B-roll仍可能承接之前主角的行动；"
+    "若前段准备、后段实施，说明可观察的动作衔接，再决定是否共用叙事ID。确实换搭档的两个人要分开。勿以认不出脸直接断定换了剧情人物。"
+    "scenes 每项含 id、a、b、mode（dialogue/narration/visual/mixed/unknown）、kind（main/insert/other）、people（角色id数组）、"
+    "goal（观众应看懂什么）、evidence（可复看依据）、flex（可由配音或替代画面承担的细节）。"
+    "按原参考逐场注明 mode 为 dialogue、narration、visual 或 mixed；画面没有发言时 turns 可为空，没有人物时 cast 可为空。同地、同一组人物的连续对话请归同一叙事场，逐句归属写进turns；正反打本身不是换场。场次与角色id及引用请统一用非空字符串。主要对话对象变化应能读出，插镜单列，场次数自定。turns 每项含 a、b、scene（场次id）、"
+    "text、mode（dialogue或narration或unknown；字幕本身不能确定画内说者）、speaker、listener（角色id或?）、evidence（归属依据或为何未知）。按主要发言顺序写，"
+    "长片可合并同一人的连续话，保住关键问答和转折。秒数用数字。不要求每句拍说者。"
 )
 TOKEN_LIMIT = 4600
 
@@ -47,6 +50,11 @@ def normalize_record(obj, mode, duration):
     # The 4 fps proxy's last image may extend one sampling interval past the audio.
     edits = []
     if mode == 'structured':
+        for i,person in enumerate(obj["cast"]):
+            value = person.get("narrative_role")
+            if value in ("自己","自身","self") and value not in {p["id"] for p in obj["cast"]}:
+                person["narrative_role"] = person["id"]
+                edits.append({"field":f"cast[{i}].narrative_role","from":value,"to":person["id"]})
         # Numeric IDs sometimes arrive as a number in turns and a string in scenes.
         # Canonicalize types only. Missing references and ID collisions still fail validation.
         for field, keys in (('cast', ('id',)), ('scenes', ('id',)), ('turns', ('scene','speaker','listener'))):
@@ -129,6 +137,40 @@ def validate(obj, mode, duration, *, require_modes=False):
         seen_turns.add(identity)
 
 
+def check_narrative_cast(obj):
+    from collections import Counter
+
+    cast = {v["id"]: v for v in obj["cast"]}
+    if (len(cast) < 2 or len(obj["scenes"]) < 2) and not any(
+        "narrative_role" in r for r in cast.values()
+    ):
+        return
+    for role in cast.values():
+        target = role.get("narrative_role")
+        if target not in set(cast) | {"?"} or not role.get("casting_evidence"):
+            raise MissingObservation(
+                "跨场选角须逐角色填写 narrative_role 和 casting_evidence，分开真人认脸与剧情承接；不明可填 ?"
+            )
+        if target != "?" and cast[target].get("narrative_role") != target:
+            raise ValueError("narrative_role 引用须直接指向代表角色，避免循环或多跳")
+    for scene in obj["scenes"]:
+        roles = [cast[k]["narrative_role"] for k in set(scene["people"]) if k in cast]
+        if any(n > 1 for k, n in Counter(roles).items() if k != "?"):
+            raise ValueError(
+                f"场次 {scene['id']} 的不同在场人物合并成同一角色，请复核人物交接"
+            )
+    for turn in obj.get("turns", []):
+        a, b = turn["speaker"], turn["listener"]
+        if (
+            a != b
+            and a in cast
+            and b in cast
+            and cast[a]["narrative_role"] not in ("?", None)
+            and cast[a]["narrative_role"] == cast[b]["narrative_role"]
+        ):
+            raise ValueError("对话的发言人与另一听者不可在改编投成同一角色")
+
+
 def query(gateway, key, prompt, media, mode, duration):
     error = ''
     need_media = True
@@ -141,6 +183,8 @@ def query(gateway, key, prompt, media, mode, duration):
             obj = parse_record(choice)
             transforms = normalize_record(obj, mode, duration)
             validate(obj, mode, duration, require_modes=True)
+            if mode != "summary":
+                check_narrative_cast(obj)
             return {'record':obj,'accepted':True,'format_retry':attempt,'normalizations':transforms}
         except (KeyError,ValueError,AttributeError,TypeError) as exc:
             need_media = isinstance(exc, MissingObservation) or choice.get('finish_reason') == 'length'

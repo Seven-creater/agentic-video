@@ -6,6 +6,7 @@ from media_tools import ff, read, save, sha
 from model_request import Gateway
 from request_budget import BudgetExceeded
 from action_io import run_lock
+from reference_local_patch import merge_reread
 from reference_understanding import COMMON, STRUCT, CHECK, query, compact
 
 
@@ -90,14 +91,16 @@ def _prepare(root, film, source, asr_file):
             clip,
         )
         clips.append(clip)
-        receipts.append({**c, "media_sha": sha(clip)})
+        receipts.append(
+            {**c, "clip_zero_source_seconds": c["a"], "media_sha": sha(clip)}
+        )
     if clips:
         question = (
             COMMON
             + STRUCT
             + CHECK
             + "按附片顺序核实上次的各项疑点，返回修订后的整条参考记录。"
-            "继续存疑的在 checks 中保留，不确定的说者标 ?。区间使用原片时码。"
+            "继续存疑的在 checks 中保留，不确定的说者标 ?。场次边界与所有发言使用绝对原片秒：附件第0秒对应它自己的a，不是原片0秒。范围外从原记录保留。"
             + compact({"原记录": result["record"], "附件对应": checks, "转写": info})
         )
         try:
@@ -106,12 +109,29 @@ def _prepare(root, film, source, asr_file):
             )
         except BudgetExceeded as e:
             reread = {"accepted": False, "error": str(e)}
-        save(folder / "local-read.json", reread)
         if reread["accepted"]:
-            result = reread
+            try:
+                merged = merge_reread(
+                    result["record"], reread["record"], checks, info["duration"]
+                )
+                result = {**reread, "record": merged}
+            except ValueError as error:
+                reread = {**reread, "accepted": False, "error": str(error)}
+        save(folder / "local-read.json", reread)
         for row in receipts:
             row["review_status"] = "reviewed" if reread["accepted"] else "unresolved"
+            if not reread["accepted"]:
+                row["error"] = reread.get("error", "局部观察未采用")
         result["record"]["review_receipts"] = receipts
+    edge = 0.0
+    gaps = []
+    for scene in sorted(result["record"].get("scenes", []), key=lambda s: s["a"]):
+        if scene["a"] > edge + 1 / 30:
+            gaps.append([edge, scene["a"]])
+        edge = max(edge, scene["b"])
+    if info["duration"] > edge + 1 / 30:
+        gaps.append([edge, info["duration"]])
+    result["record"]["unannotated_source_seconds"] = gaps
     save(folder / "scoped-local.json", result)
     return result
 

@@ -4,6 +4,7 @@ import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from speaker_focus import actor_labels, observed_role
 
 import numpy as np
 from action_io import checked_json, compact, fn, native_action
@@ -60,6 +61,7 @@ def reference_speakers(gateway, root, reference, media, bounds, roles):
 
 
 def scan_window(source, clip, folder, actors, gateway):
+    labels = list(actor_labels(actors).values())
     frames = sampled_frames(clip["path"], step=1)
     if len(frames) != clip["frames"]:
         raise ValueError(f"源帧数不一致 {source}")
@@ -96,7 +98,7 @@ def scan_window(source, clip, folder, actors, gateway):
             "嘴反复张合且没有吃东西才是 speech；眼、手、字幕、鼻子变化填 other。仅站着或字幕出现不能证明说话。"
             "看不清填 unknown。stable 表示头、手和身体基本原地、没举物转身或进出画，重复这个区间可自然衔接。"
             '返回 {"rows":[{"id":"原ID","role":"编号或?","motion":"speech/other/unknown","stable":true,"why":"可见的开闭与动作"}]}。'
-            + compact({"演员外观": actors, "顺序": ids})
+            + compact({"已知外观名，其他演员可直接写外观": labels, "顺序": ids})
         )
         # Previously recorded responses can be recovered when every source id and identity is unambiguous.
         # Do not guess from a number, an ambiguous alias, or a missing row.
@@ -140,7 +142,7 @@ def scan_window(source, clip, folder, actors, gateway):
                 continue
         if out is None:
             properties = {
-                "role": {"type": "string", "enum": [*actors, "?"]},
+                "role": {"type": "string", "minLength": 1},
                 "motion": {"type": "string", "enum": ["speech", "other", "unknown"]},
                 "stable": {"type": "boolean"},
                 "why": {"type": "string", "minLength": 1},
@@ -158,9 +160,9 @@ def scan_window(source, clip, folder, actors, gateway):
             name, args, message = native_action(
                 gateway,
                 prior_key + "-structured",
-                "每张附图是一个追踪目标，依次写到对应的 image_1 等参数。演员role只用工具枚举。"
+                "每张附图是一个追踪目标，依次写到对应的 image_1 等参数。演员role填写实际可见外观；匹配已知外观时原样照录，其他人直接写外观。"
                 + prompt.split("返回")[0]
-                + compact(actors),
+                + compact(labels),
                 [fn("record_mouths", "按附图分别登记实际嘴部动作及演员。", cols)],
                 media=[t["path"] for t in block],
                 limit=2400,
@@ -168,7 +170,12 @@ def scan_window(source, clip, folder, actors, gateway):
             )
             out = {
                 "rows": [
-                    dict(args[f"image_{i + 1}"], id=t["id"])
+                    dict(
+                        args[f"image_{i + 1}"],
+                        id=t["id"],
+                        observed_actor=args[f"image_{i + 1}"]["role"],
+                        role=observed_role(args[f"image_{i + 1}"]["role"], actors),
+                    )
                     for i, t in enumerate(block)
                 ]
             }
@@ -192,7 +199,7 @@ def scan_window(source, clip, folder, actors, gateway):
                 "image": tr["path"].name,
             }
             observations.append(obs)
-            if ans["motion"] == "speech" and ans["role"] != "?":
+            if ans["motion"] == "speech" and ans["role"] in actors:
                 accepted.append(
                     {
                         **obs,

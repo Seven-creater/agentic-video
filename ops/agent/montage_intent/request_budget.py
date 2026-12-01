@@ -1,7 +1,32 @@
 """Reserve each outbound attempt under one cross-process SQLite transaction."""
 
+import json
 import sqlite3
 from contextlib import closing
+
+
+RATE_LIMITED = "rate_limited_before_generation"
+
+
+def response_status(response):
+    usage = response.get("usage") or {}
+    if isinstance(usage.get("total_tokens"), int):
+        return "received"
+    error = response.get("error") or {}
+    if not response.get("choices") and str(error.get("code")) in {"429", "1302"}:
+        if str(error["code"]) == "1302":
+            return RATE_LIMITED
+        try:
+            detail = json.loads(error.get("message", ""))
+        except (ValueError, TypeError):
+            detail = {}
+        if (
+            isinstance(detail, dict)
+            and isinstance(detail.get("error"), dict)
+            and str(detail["error"].get("code")) == "1302"
+        ):
+            return RATE_LIMITED
+    return "unknown_usage"
 
 
 class BudgetExceeded(RuntimeError):
@@ -46,9 +71,9 @@ class RequestBudget:
 
     def snapshot(self):
         with closing(self.connect()) as db:
-            count, known, reserve, unknown = db.execute(
-                "SELECT count(*),coalesce(sum(used),0),coalesce(sum(CASE WHEN used IS NULL THEN reserve ELSE 0 END),0),count(*)-count(used) FROM attempts WHERE scope=?",
-                (self.scope,),
+            count, known, reserve, unknown, limited = db.execute(
+                "SELECT count(*),coalesce(sum(used),0),coalesce(sum(CASE WHEN used IS NULL THEN reserve ELSE 0 END),0),coalesce(sum(CASE WHEN used IS NULL AND status<>? THEN 1 ELSE 0 END),0),coalesce(sum(CASE WHEN status=? THEN 1 ELSE 0 END),0) FROM attempts WHERE scope=?",
+                (RATE_LIMITED, RATE_LIMITED, self.scope),
             ).fetchone()
         return {
             "max_requests": self.calls,
@@ -56,24 +81,30 @@ class RequestBudget:
             "known_tokens": known,
             "remaining_unreserved_tokens": self.tokens - known - reserve,
             "unsettled_requests": unknown,
+            "rate_limited_requests": limited,
         }
 
-    def restore(self, key, usage, unknown_reserve):
+    def restore(self, key, usage, unknown_reserve, status=None):
+        status = status or ("received" if usage is not None else "unknown_usage")
         with closing(self.connect()) as db:
             db.execute(
                 "INSERT OR IGNORE INTO attempts VALUES(?,?,?,?,?)",
                 (
                     self.scope,
                     key,
-                    usage if usage is not None else unknown_reserve,
+                    0
+                    if status == RATE_LIMITED
+                    else usage
+                    if usage is not None
+                    else unknown_reserve,
                     usage,
-                    "received" if usage is not None else "unknown_usage",
+                    status,
                 ),
             )
 
     def settle(self, key, usage, status):
         with closing(self.connect()) as db:
             db.execute(
-                "UPDATE attempts SET used=?,status=? WHERE scope=? AND key=?",
-                (usage, status, self.scope, key),
+                "UPDATE attempts SET used=?,status=?,reserve=CASE WHEN ?=? THEN 0 ELSE reserve END WHERE scope=? AND key=?",
+                (usage, status, status, RATE_LIMITED, self.scope, key),
             )

@@ -106,6 +106,39 @@ def checked(rows, length, sources):
     if issues:raise Rejected(issues)
     return [{k:r[k] for k in ('source','start','frames')} for r in rows]
 
+def repeated_source_ranges(cuts):
+    """Report consecutive restarts of the same source segment, including a partial tail."""
+    runs = []
+    i = pos = 0
+    while i < len(cuts):
+        first = cuts[i]
+        j, frames = i + 1, first["frames"]
+        while j < len(cuts):
+            row = cuts[j]
+            if (row["source"], row["start"]) != (
+                first["source"],
+                first["start"],
+            ) or row["frames"] > first["frames"]:
+                break
+            frames += row["frames"]
+            j += 1
+            if row["frames"] != first["frames"]:
+                break
+        if j > i + 1:
+            runs.append(
+                {
+                    "out": [pos, pos + frames],
+                    "source": first["source"],
+                    "start": first["start"],
+                    "period": first["frames"],
+                    "full_cycles": frames // first["frames"],
+                    "tail": frames % first["frames"],
+                }
+            )
+        i, pos = j, pos + frames
+    return runs
+
+
 def expand(rows):
     return [(r['source'],i) for r in rows for i in range(r['start'],r['start']+r['frames'])]
 

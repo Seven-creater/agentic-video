@@ -33,6 +33,7 @@ def narrative(reference):
         "scenes": [
             {
                 "id": s["id"],
+                **{k: s[k] for k in ("a", "b", "kind", "flex") if k in s},
                 "mode": m,
                 "people": s.get("people", []),
                 "goal": s.get("goal", ""),

@@ -114,6 +114,20 @@ def run(manifest, film, batch, evaluate=False):
                     ("SPEECH_TOKEN_LIMIT", "350000"),
                 )
             },
+            "case_budget": {
+                "calls": int(
+                    os.environ.get(
+                        "MONTAGE_CASE_CALLS", os.environ.get("MONTAGE_BATCH_CALLS", 220)
+                    )
+                ),
+                "tokens": int(
+                    os.environ.get(
+                        "MONTAGE_CASE_TOKENS",
+                        os.environ.get("MONTAGE_BATCH_TOKENS", 2100000),
+                    )
+                ),
+                "dialogue_reserve_fraction": 0.25,
+            },
             "code_sha": production_code_sha(),
         }
         bind_episode(
@@ -163,6 +177,9 @@ def run(manifest, film, batch, evaluate=False):
             "speech": [root / "speech/dialogue-frozen.json"],
         }
 
+        case_calls = policy["case_budget"]["calls"]
+        case_tokens = policy["case_budget"]["tokens"]
+
         def step(name, script, *args, overrides=None):
             done = root / (name + "-done.json")
             if done.exists():
@@ -171,12 +188,36 @@ def run(manifest, film, batch, evaluate=False):
                     Path(p).is_file() and sha(Path(p)) == h for p, h in receipts.items()
                 ):
                     return
+            # Once the reference is known, pure visual/narration cases use their entire share.
+            dialogue = (
+                name == "reference"
+                or narrative(read(refroot / film / "scoped-local.json")["record"])[
+                    "has_dialogue"
+                ]
+            )
+            protect = dialogue and name not in ("speech", "judge")
+            hold_calls = case_calls // 4 if protect else 0
+            hold_tokens = case_tokens // 4 if protect else 0
+            stage_env = dict(
+                MONTAGE_CASE_DB=str(root / "budget.sqlite"),
+                MONTAGE_CASE_CALLS=str(case_calls - hold_calls),
+                MONTAGE_CASE_TOKENS=str(case_tokens - hold_tokens),
+            )
+            save(
+                root / (name + "-allocation.json"),
+                {
+                    "case_calls": case_calls,
+                    "case_tokens": case_tokens,
+                    "held_for_dialogue_calls": hold_calls,
+                    "held_for_dialogue_tokens": hold_tokens,
+                },
+            )
             logfile = root / (name + ".log")
             with logfile.open("a") as log:
                 log_start = log.tell()
                 proc = subprocess.run(
                     [sys.executable, OPS / script, *map(str, args)],
-                    env=dict(env, **(overrides or {})),
+                    env={**env, **stage_env, **(overrides or {})},
                     stdout=log,
                     stderr=log,
                 )
@@ -273,9 +314,22 @@ def run(manifest, film, batch, evaluate=False):
                 overrides={"EDIT_RUN_DIR": str(mouth), "EDIT_OPEN_LIBRARY": "1"},
             )
             final = read(mouth / "dialogue-frozen.json")
+        # A successful dialogue patch does not certify the unchanged narrative of its parent.
+        pending_story = frozen.get("pending_scenes", [])
+        quality = (
+            "complete"
+            if (
+                frozen.get("status") == final.get("status") == "complete"
+                and not pending_story
+                and not final.get("pending")
+            )
+            else "incomplete"
+        )
         save(
             root / "outcome.json",
             {
+                "quality_status": quality,
+                "parent_pending_scenes": pending_story,
                 "initial_edit": frozen,
                 "stage_stops": {
                     "edit": frozen.get("status"),

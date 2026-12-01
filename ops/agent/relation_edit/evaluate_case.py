@@ -5,7 +5,16 @@ from math import isfinite
 from pathlib import Path
 
 from action_io import compact
-from media_tools import audio_hash, ff, inspect, proxy, read, save, sha
+from media_tools import (
+    repeated_source_ranges,
+    audio_hash,
+    ff,
+    inspect,
+    proxy,
+    read,
+    save,
+    sha,
+)
 from model_request import Gateway
 from omni_story.agent.tool_contract import parse_record
 
@@ -153,6 +162,67 @@ def compare_cues(rows, reads, ids, conflict):
             }
         )
     return result
+
+
+def check_restarts(gate, folder, film, runs):
+    if not runs:
+        return {"status": "not_applicable", "checked": []}
+    from request_budget import BudgetExceeded
+
+    samples = sorted(runs, key=lambda r: r["out"][1] - r["out"][0], reverse=True)[:2]
+    clips = []
+    for i, row in enumerate(samples):
+        a, b = row["out"]
+        clip = folder / f"anonymous-motion-{i}.mp4"
+        ff(
+            "-ss",
+            str(max(0, a - 9) / 30),
+            "-i",
+            film,
+            "-t",
+            str((b - max(0, a - 9) + 9) / 30),
+            "-vf",
+            "fps=30,scale=640:-2",
+            "-an",
+            "-threads",
+            2,
+            clip,
+        )
+        clips.append(clip)
+    prompt = (
+        "依次静音观察这些匿名短片，每段先自由描述演员和具体动作，再记是否出现动作重置。"
+        "原地持续讲话的嘴部变化可以自然重复。JSON observations数组，每项 id=从1起的片号，"
+        "motion=natural/visible_restart/unknown，evidence=实际看到了什么。"
+    )
+    try:
+        raw = gate.call("eval-motion-excerpts", "qwen", prompt, clips, limit=1200)
+        rows = parse_record(raw["choices"][0])["observations"]
+        if (
+            not isinstance(rows, list)
+            or [v["id"] for v in rows] != list(range(1, len(samples) + 1))
+            or any(
+                v.get("motion") not in ("natural", "visible_restart", "unknown")
+                or not v.get("evidence")
+                for v in rows
+            )
+        ):
+            raise ValueError("片号、观察或动作证据不完整")
+    except (BudgetExceeded, ValueError, KeyError, TypeError) as err:
+        return {"status": "unknown", "why": str(err), "checked": []}
+    status = (
+        "fail"
+        if any(v["motion"] == "visible_restart" for v in rows)
+        else "unknown"
+        if len(samples) < len(runs) or any(v["motion"] == "unknown" for v in rows)
+        else "pass"
+    )
+    return {
+        "status": status,
+        "checked": [
+            {**v, "timeline": s, "clip_sha": sha(p)}
+            for v, s, p in zip(rows, samples, clips)
+        ],
+    }
 
 
 def run(root, reference, clock=None):
@@ -310,6 +380,58 @@ def run(root, reference, clock=None):
             )
         except (KeyError, ValueError, TypeError) as e:
             verdict = {"status": "unknown", "why": str(e)}
+    # Inspect frozen mappings only after anonymous observations and verdicts have been recorded.
+    speech_state = root / "speech/dialogue-state.json"
+    cuts = final.get("cuts", [])
+    if speech_state.exists() and final.get("from_stage") != "initial_edit":
+        cuts = read(speech_state)["cuts"]
+    restarts = repeated_source_ranges(cuts)
+    playback = check_restarts(gate, folder, film, restarts)
+    # A blind judge can describe a blinking/gesturing loop as two people talking.
+    # Compare its answer after the read; no production answer is shown to the evaluator.
+    slots_path = root / "speech/speech-slots.json"
+    looks_path = root / "speech/evidence/whole-shot-attribution.json"
+    slots = read(slots_path) if slots_path.is_file() else {}
+    looks = read(looks_path) if looks_path.is_file() else {}
+    for check in playback["checked"]:
+        loop = check["timeline"]
+        motion = sorted(
+            {
+                looks.get(k, {}).get("replay_motion", "unknown")
+                for k, v in slots.items()
+                if v["source"] == loop["source"]
+                and v["start"] <= loop["start"]
+                and loop["start"] + loop["period"] <= v["end"]
+            }
+        )
+        check["separate_production_observations"] = motion
+        if (
+            check["motion"] == "natural"
+            and motion != ["stationary_speech"]
+            and playback["status"] == "pass"
+        ):
+            playback["status"] = "unknown"
+            playback["reason"] = "盲评认为自然，源段动作证据缺失或有冲突，保留分歧"
+
+    outcome = read(root / "outcome.json")
+    for item in verdict.get("items", []):
+        if item["dimension"] == "replay" and restarts and playback["status"] != "pass":
+            if item["status"] != "fail":
+                item.update(
+                    status=playback["status"],
+                    evidence="冻结后原速局部复核：" + str(playback["checked"])[:700],
+                )
+        if (
+            item["dimension"] == "speaker"
+            and item["status"] == "na"
+            and outcome.get("narrative", {}).get("has_dialogue")
+        ):
+            item.update(
+                status="unknown",
+                evidence="独立盲读与制作侧对参考表达形式不一致，留待人工；不计说者通过。",
+            )
+    if any(i.get("status") == "unknown" for i in verdict.get("items", [])):
+        verdict["status"] = "needs_review"
     save(
         folder / "result.json",
         {
@@ -319,6 +441,8 @@ def run(root, reference, clock=None):
             "judge": "qwen3.8-omni-flash",
             "audio_control": control,
             "blind_cue_times": anchors,
+            "exact_source_restarts_after_blind_read": restarts,
+            "independent_restart_review": playback,
             "verdict": verdict,
         },
     )

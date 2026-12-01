@@ -79,13 +79,28 @@ def source_note(k, caller):
         2,
         view,
     )
-    msg = f"仅看这一个无声素材窗口，共{s['frames']}帧，30fps。按明显变化写谁和谁同框、谁转向谁、开口和道具动作、有无不确定。包含开头和末尾，说明粗略时间。120字以内，JSON 含 visible 字段。"
+
+    def valid(d):
+        if not d.get("visible") or not isinstance(d.get("events"), list):
+            raise ValueError("需 visible 及 events；不确定的动作可留空")
+        for event in d["events"]:
+            a, b = event["out"]
+            if (
+                type(a) != int
+                or type(b) != int
+                or not 0 <= a < b <= s["frames"]
+                or not event.get("seen")
+            ):
+                raise ValueError(f"动作区间须用本源窗的帧 [0,{s['frames']}) 及实见动作")
+        return True
+
+    msg = f"仅看这一个无声素材窗口，共{s['frames']}帧，30fps。按明显变化写谁和谁同框、谁转向谁、开口和道具动作、有无不确定。包含开头和末尾，说明粗略时间。JSON 含简短 visible，以及 events 数组，每项 out=[源起帧,止帧不含]、seen=可见演员和动作。区分起步、停住及持续说话；无证据可空。"
     val = caller(
         "src-" + tag(k),
         msg,
         [view],
         limit=1250,
-        validate=lambda d: bool(d.get("visible")),
+        validate=valid,
     )
     save(dest, val)
     return val

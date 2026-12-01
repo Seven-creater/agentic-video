@@ -20,7 +20,9 @@ def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def checked_json(gateway, key, prompt, check, media=(), limit=1800, attempts=3):
+def checked_json(
+    gateway, key, prompt, check, media=(), limit=1800, attempts=3, repair_context=None
+):
     feedback = ""
     for attempt in range(attempts):
         tag = key if not attempt else f"{key}-fix{attempt}"
@@ -34,6 +36,10 @@ def checked_json(gateway, key, prompt, check, media=(), limit=1800, attempts=3):
         except (ValueError, KeyError, TypeError) as error:
             raw = choice["message"].get("content") or ""
             feedback = "\n未执行。上次草稿 " + raw + "\n错误 " + str(error)
+            if repair_context and isinstance(error, Rejected):
+                scoped = repair_context(value, error)
+                if scoped:
+                    prompt = scoped
             save(
                 gateway.root / "ledger" / tag / "rejected.json",
                 {

@@ -25,10 +25,12 @@ def reference_roles(reference):
     return list(dict.fromkeys(ids)), participants.intersection(ids)
 
 
-def validate_bindings(roles, sources, allowed=(), required=()):
+def validate_bindings(roles, sources, allowed=(), required=(), proof=()):
     if not isinstance(roles, list) or (required and not roles):
         raise ValueError("请列出本版采用的角色绑定")
     seen = set()
+    identities = set()
+    witnessed = {p["role"]: p["look"] for p in proof}
     for row in roles:
         role = row.get("role", "").strip()
         if allowed and role not in allowed:
@@ -45,6 +47,43 @@ def validate_bindings(roles, sources, allowed=(), required=()):
             or not source
         ):
             raise ValueError(f"{role} 缺演员外观或源证据")
+        if "actor_id" in row or witnessed:
+            actor_id = row.get("actor_id", "")
+            candidates = source.get("people", [])
+            if not actor_id or (actor_id != "?" and actor_id not in candidates):
+                raise ValueError(
+                    f"{role} 需单独填写该窗可见演员的目录编号 {candidates} 或 ?"
+                )
+            if actor_id != "?" and actor_id in identities:
+                raise ValueError(f"两个角色绑定了同一演员 {actor_id}")
+            identities.add(actor_id)
+            expected = witnessed.get(role)
+            role_proof = [p for p in proof if p["role"] == role]
+            ids = {
+                p["actor_id"]
+                for p in role_proof
+                if p.get("actor_id") not in (None, "?")
+            }
+            anchors = [
+                p
+                for p in proof
+                if p.get("window") == row["source"] and p.get("frame") == row["frame"]
+            ]
+            same_witness = bool(anchors) and {p["role"] for p in anchors} == {role}
+            if ids and actor_id not in ids and not row.get("recast_evidence"):
+                raise ValueError(
+                    f"{role} 的实帧依据绑定 {sorted(ids)}，如改选请附新演员实帧依据"
+                )
+            if (
+                expected
+                and not row.get("recast_evidence")
+                and (actor_id in ids or same_witness)
+            ):
+                row["actor"] = expected
+            if expected and expected != row["actor"] and not row.get("recast_evidence"):
+                raise ValueError(
+                    f"{role} 的已看外观为 {expected}。沿用该外观，或在 recast_evidence 单列重新选角的实帧依据"
+                )
         if (
             type(row.get("frame")) is not int
             or not 0 <= row["frame"] < source["frames"]

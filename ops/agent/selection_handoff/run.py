@@ -23,9 +23,15 @@ def compact(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
-def ask(tag, prompt, check):
+def ask(tag, prompt, check, repair_context=None):
     return checked_json(
-        gateway, "handoff-" + tag, prompt, check, limit=2300, attempts=2
+        gateway,
+        "handoff-" + tag,
+        prompt,
+        check,
+        limit=2300,
+        attempts=2,
+        repair_context=repair_context,
     )
 
 
@@ -57,10 +63,30 @@ def nominate(job):
             '"evidence":"目录具体描写支持什么","gap":"还看不出来什么"}]}。每栏一句话，区分目录事实和拟用方法。'
         )
     )
+
+    def repair(draft, error):
+        # Re-send only when IDs are valid and only declared fields were omitted.
+        issues = error.issues
+        if not issues or any(
+            "missing" not in issue or "id" not in issue for issue in issues
+        ):
+            return None
+        choices = [v["id"] for v in draft["picks"]]
+        if any(k not in rows for k in choices):
+            return None
+        return (
+            "修复已选本页候选的缺字段。沿用这些ID和原用途，返回含 picks 的完整 JSON；"
+            "每项含 id,use,evidence,gap。"
+            + compact(
+                {"参考": brief(film), "这些候选的目录": {k: rows[k] for k in choices}}
+            )
+        )
+
     val = ask(
         f"{film}-page{idx}",
         q,
         lambda o: check_list(o, rows, 3, ["use", "evidence", "gap"]),
+        repair_context=repair,
     )
     save(folder / f"page{idx}.json", val)
     print("page", film, idx, flush=True)

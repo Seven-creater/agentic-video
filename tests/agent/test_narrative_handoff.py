@@ -1,0 +1,353 @@
+from copy import deepcopy
+from pathlib import Path
+import sys
+
+import pytest
+
+ops = Path(__file__).resolve().parents[2] / "ops/agent"
+sys.path[:0] = [
+    str(ops / name) for name in ("montage_intent", "relation_edit", "selection_handoff")
+]
+from cast_continuity import casting_groups, shared_roles
+from dialogue_pass import apply_lines, dialogue_gaps, use_full_frame_observations
+from handoff import gap_scope
+from media_tools import repeated_source_ranges
+from reference_local_patch import merge_reread
+from selection_trial import validate_bindings
+from speaker_focus import attribution, observed_role
+
+
+def reference():
+    scene = {
+        "id": "inside",
+        "kind": "main",
+        "mode": "mixed",
+        "people": ["hero"],
+        "a": 0,
+        "b": 15,
+        "goal": "准备出发",
+        "evidence": "拿起背包",
+        "flex": "道具可换",
+    }
+    return {
+        "checks": [
+            {"a": 6, "b": 10.5, "why": "行为"},
+            {"a": 15, "b": 21.5, "why": "结果"},
+        ],
+        "cast": [{"id": "hero", "look": "一名女子"}],
+        "scenes": [
+            scene,
+            dict(scene, id="outside", a=15, b=21.5, mode="visual", goal="行动"),
+        ],
+        "turns": [
+            {
+                "a": 1.5,
+                "b": 6,
+                "text": "出发",
+                "evidence": "口型",
+                "mode": "dialogue",
+                "speaker": "hero",
+                "listener": "?",
+                "scene": "inside",
+            }
+        ],
+    }
+
+
+def test_reread_does_not_publish_local_clock_or_erase_unseen_preparation():
+    parent = reference()
+    new = deepcopy(parent)
+    new["scenes"][0]["b"] = new["scenes"][1]["a"] = 4.4
+    new["scenes"][1]["b"] = 6.6
+    with pytest.raises(ValueError):
+        merge_reread(parent, new, parent["checks"], 21.57)
+    new = deepcopy(parent)
+    new["scenes"][0]["goal"] = "坐在床上"
+    new["turns"] = []
+    new["scenes"][1]["goal"] = "同一人行走"
+    result = merge_reread(parent, new, parent["checks"], 21.57)
+    assert result["scenes"][0]["goal"] == parent["scenes"][0]["goal"]
+    assert result["scenes"][1]["goal"] == "同一人行走"
+    assert result["turns"] == parent["turns"]
+    assert shared_roles(casting_groups(result)) == ["hero"]
+
+
+def test_source_identity_and_candidate_gap_follow_current_selection():
+    pool = {"take": {"frames": 20, "people": ["A2", "B4"]}}
+    row = {
+        "role": "hero",
+        "source": "take",
+        "frame": 2,
+        "actor": "圆耳",
+        "actor_id": "A2",
+        "evidence": "站立",
+    }
+    proof = [{"role": "hero", "look": "圆耳"}]
+    validate_bindings([row], pool, ["hero"], ["hero"], proof)
+    for change in ({"actor_id": "A9"}, {"actor": "圆耳或条纹"}, {"actor_id": ""}):
+        with pytest.raises(ValueError):
+            validate_bindings([{**row, **change}], pool, ["hero"], ["hero"], proof)
+    validate_bindings(
+        [
+            {
+                **row,
+                "actor": "条纹",
+                "actor_id": "B4",
+                "recast_evidence": "第2帧条纹在回答",
+            }
+        ],
+        pool,
+        ["hero"],
+        ["hero"],
+        proof,
+    )
+    receipt = gap_scope(
+        {"picks": [{"id": "s123:1"}], "gap": "s112:9 与本窗不一致，已弃用"}
+    )
+    assert receipt["outside_selection"] == ["s112:9"]
+    assert receipt["selected_mentions"] == []
+    note = gap_scope(
+        {"picks": [{"id": "s123:1"}], "gap": "s2 已选 s123:1，另弃用 s008:4"},
+        [{"id": "s2"}],
+    )
+    assert note["reference_scene_mentions"] == ["s2"]
+    assert note["outside_selection"] == ["s008:4"]
+    assert gap_scope({"picks": [{"id": "s123:1"}], "gap": "s123:1 缺少正面"})[
+        "selected_mentions"
+    ] == ["s123:1"]
+
+
+def test_visible_unbound_performer_conflicts_and_gestures_cannot_loop():
+    roles = {"hero": "C001圆耳"}
+    seen = observed_role("带条纹的帽子", roles)
+    assert seen != "hero" and seen != "?"
+    cuts = [{"source": "x", "start": 0, "frames": 4}] * 3
+    cuts += [{"source": "x", "start": 0, "frames": 2}]
+    slots = {
+        "m": {"actor": "hero", "source": "x", "start": 0, "end": 4, "stable": True}
+    }
+    looks = {"m": {"primary": seen, "replay_motion": "visible_restart"}}
+    use_full_frame_observations(slots, looks)
+    rows = [{"role": "hero", "out": [0, 14]}]
+    assert attribution(rows, cuts, slots, looks)[0]["conflict"] == 14
+    assert repeated_source_ranges(cuts)[0] == {
+        "out": [0, 14],
+        "source": "x",
+        "start": 0,
+        "period": 4,
+        "full_cycles": 3,
+        "tail": 2,
+    }
+    assert not slots["m"]["loopable"]
+    with pytest.raises(ValueError):
+        apply_lines(
+            cuts, rows, [{"line": 1, "slot": "m"}], slots, {"x": {"frames": 4}}, 14
+        )
+    looks["m"].update(primary="hero", replay_motion="stationary_speech")
+    use_full_frame_observations(slots, looks)
+    assert (
+        apply_lines(
+            cuts, rows, [{"line": 1, "slot": "m"}], slots, {"x": {"frames": 4}}, 14
+        )
+        == cuts
+    )
+
+
+def test_proven_reaction_cut_accepted_but_conflict_or_visible_restart_is_pending():
+    scores = [{"line": 1, "role": "hero", "expected_frames": 0}]
+    focus = [{"line": 1, "clear": 0, "conflict": 0}]
+    reaction = {
+        "line": 1,
+        "use": "reaction",
+        "attributed_role": "hero",
+        "restart": "natural",
+    }
+    assert dialogue_gaps(scores, focus, {}) == [1]
+    assert dialogue_gaps(scores, focus, {}, [reaction]) == []
+    assert dialogue_gaps(scores, focus, {}, [{**reaction, "restart": "visible"}]) == [1]
+    assert dialogue_gaps(scores, [{**focus[0], "conflict": 10}], {}, [reaction]) == [1]
+
+
+def test_out_of_scope_gap_clock_can_keep_legacy_records_without_new_fields():
+    ref = reference()
+    for s in ref["scenes"]:
+        del s["mode"]
+    result = merge_reread(ref, deepcopy(ref), ref["checks"], 21.57)
+    assert result["scenes"] == ref["scenes"]
+
+
+def test_case_allocation_preserves_calls_for_dialogue_and_unspent_for_other_film(
+    tmp_path, monkeypatch
+):
+    from model_request import Gateway
+    from request_budget import BudgetExceeded
+    from types import SimpleNamespace
+    import json
+    import model_request
+
+    for k in ("MONTAGE_SSH", "MONTAGE_SYNC", "MONTAGE_HOST", "MONTAGE_REMOTE_DIR"):
+        monkeypatch.setenv(k, "stub")
+    monkeypatch.setenv("MONTAGE_BATCH_DB", str(tmp_path / "batch.db"))
+    monkeypatch.setenv("MONTAGE_BATCH_CALLS", "3")
+    monkeypatch.setenv("MONTAGE_BATCH_TOKENS", "60000")
+    monkeypatch.setenv("MONTAGE_CASE_DB", str(tmp_path / "film1.db"))
+    monkeypatch.setenv("MONTAGE_CASE_CALLS", "1")
+    monkeypatch.setenv("MONTAGE_CASE_TOKENS", "30000")
+    sent = []
+
+    def send(*args, **kw):
+        sent.append(json.loads(kw["input"])["key"])
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "response": {
+                        "model": "glm-5.3-flash",
+                        "usage": {"total_tokens": 17},
+                        "choices": [{"message": {"content": "ok"}}],
+                    }
+                }
+            ),
+        )
+
+    monkeypatch.setattr(model_request.subprocess, "run", send)
+    g = Gateway(tmp_path / "edit")
+    g.call("first", "glm", "draft")
+    with pytest.raises(BudgetExceeded):
+        g.call("second", "glm", "new request")
+    assert g.batch_budget.snapshot()["remaining_requests"] == 2
+    monkeypatch.setenv("MONTAGE_CASE_CALLS", "2")
+    g = Gateway(tmp_path / "speech")
+    g.call("line", "glm", "watch line")
+    g.call("line", "glm", "watch line")
+    monkeypatch.setenv("MONTAGE_CASE_DB", str(tmp_path / "film2.db"))
+    Gateway(tmp_path / "next").call("first", "glm", "draft")
+    assert len(sent) == len(set(sent)) == 3
+
+
+def test_narrative_carry_can_share_cast_without_asserting_real_person_identity():
+    from handoff import reference_record
+    from reference_understanding import check_narrative_cast
+
+    r = reference()
+    r["cast"][0].update(narrative_role="hero", casting_evidence="拿起装备")
+    r["cast"].append(
+        {
+            "id": "masked",
+            "look": "戴头盔，看不清脸",
+            "narrative_role": "hero",
+            "casting_evidence": "拿起装备后切到使用它的行动",
+        }
+    )
+    r["scenes"][1]["people"] = ["masked"]
+    check_narrative_cast(r)
+    out = reference_record(r)
+    assert out["scenes"][1]["people"] == ["hero"]
+    assert r["scenes"][1]["people"] == ["masked"]
+    assert len(out["cast"]) == 1 and len(out["observed_cast"]) == 2
+    r["scenes"][1]["people"] = ["hero", "masked"]
+    with pytest.raises(ValueError):
+        reference_record(r)
+
+
+def test_partner_change_and_bound_search_are_not_conflated():
+    from handoff import reference_record
+    from cast_continuity import window_search
+
+    r = reference()
+    r["cast"] = [
+        dict(id=k, look=k, narrative_role=k, casting_evidence="与另一位交谈")
+        for k in "abc"
+    ]
+    r["scenes"][0]["people"] = ["a", "b"]
+    r["scenes"][1]["people"] = ["b", "c"]
+    r["turns"] = []
+    out = reference_record(r)
+    assert [s["people"] for s in out["scenes"]] == [["a", "b"], ["b", "c"]]
+    windows = {"w": {"people": ["P1"], "action": "步行", "speech": "", "frames": 30}}
+    result = window_search(
+        windows, ["b"], "走", bindings=[{"role": "b", "actor_id": "P1"}]
+    )
+    assert result["total"] == 1 and result["bound_catalog_actors"] == {"b": "P1"}
+    assert (
+        window_search(windows, ["c"], "走", bindings=[{"role": "c", "actor_id": "?"}])[
+            "total"
+        ]
+        == 0
+    )
+
+
+def test_explicit_self_reference_is_an_unambiguous_id_normalization():
+    from reference_understanding import normalize_record
+
+    r = reference()
+    r["cast"][0].update(narrative_role="自己", casting_evidence="本人准备并出发")
+    changes = normalize_record(r, "structured", 21.57)
+    assert r["cast"][0]["narrative_role"] == "hero"
+    assert any(row["from"] == "自己" for row in changes)
+
+
+def test_authoritative_throttle_reconciles_three_budgets_without_refunding_calls(
+    tmp_path, monkeypatch
+):
+    import json
+    from model_request import Gateway
+    from request_budget import RATE_LIMITED, RequestBudget, response_status
+
+    for name in ("MONTAGE_SSH", "MONTAGE_SYNC", "MONTAGE_HOST", "MONTAGE_REMOTE_DIR"):
+        monkeypatch.setenv(name, "stub")
+    for name in ("CASE", "BATCH"):
+        monkeypatch.setenv(f"MONTAGE_{name}_DB", str(tmp_path / (name + ".db")))
+        monkeypatch.setenv(f"MONTAGE_{name}_CALLS", "2")
+        monkeypatch.setenv(f"MONTAGE_{name}_TOKENS", "100")
+    gw = Gateway(tmp_path / "selection")
+    stage = RequestBudget(gw.root / "budget.sqlite", "handoff-", 2, 100)
+    for budget in (stage, gw.case_budget, gw.batch_budget):
+        budget.reserve("attempt", 90)
+        budget.settle("attempt", None, "unknown_usage")
+    error = {"error": {"code": 429, "message": json.dumps({"error": {"code": "1302"}})}}
+    folder = gw.root / "ledger/handoff-page"
+    folder.mkdir(parents=True)
+    (folder / "request.json").write_text(
+        json.dumps({"key": "attempt", "engine": "glm"})
+    )
+    (folder / "response.json").write_text(json.dumps({"response": error}))
+    gw.set_budget("handoff-", 2, 100)
+    gw.set_budget("handoff-", 2, 100)
+    for budget in (stage, gw.case_budget, gw.batch_budget):
+        snap = budget.snapshot()
+        assert (snap["remaining_requests"], snap["remaining_unreserved_tokens"]) == (
+            1,
+            100,
+        )
+        assert (snap["unsettled_requests"], snap["rate_limited_requests"]) == (0, 1)
+        with budget.connect() as db:
+            assert db.execute(
+                "SELECT used,status FROM attempts WHERE key='attempt'"
+            ).fetchone() == (None, RATE_LIMITED)
+    assert (
+        response_status({"error": {"code": 429, "message": "gateway error"}})
+        == "unknown_usage"
+    )
+    assert response_status({**error, "usage": {"total_tokens": 7}}) == "received"
+
+
+def test_cut_review_scopes_extra_scenes_and_preserves_local_interval():
+    from edit import scoped_findings
+
+    rows = [
+        {"id": "s1", "frame": [0, 185], "status": "gap", "seen": "手臂反复从头抬起"},
+        {"id": "s2", "frame": None, "status": "gap", "seen": "本段未见"},
+    ]
+    (observed,) = scoped_findings(rows, {"s1": [0, 185]}, 245)
+    assert observed["evidence_out"] == [245, 430] and observed["status"] == "gap"
+    encoded = dict(rows[0], frame="[0,185]")
+    assert scoped_findings([encoded], {"s1": [0, 185]}, 245) == [observed]
+    with pytest.raises(ValueError):
+        scoped_findings([dict(rows[0], frame=[0, 186])], {"s1": [0, 185]}, 245)
+    with pytest.raises(ValueError):
+        scoped_findings(
+            [dict(rows[0], frame=None, status="supported")], {"s1": [0, 185]}, 245
+        )
+    with pytest.raises(ValueError):
+        scoped_findings(rows[1:], {"s1": [0, 185]}, 245)

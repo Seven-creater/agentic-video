@@ -5,7 +5,7 @@ from pathlib import Path
 from task_context import experience_packet, decision_experience
 from action_io import UnresolvedDraft, fn, native_action, compact
 from cast_continuity import (
-    main_groups,
+    casting_groups,
     shared_roles,
     catalog_pairs,
     window_search,
@@ -15,7 +15,7 @@ from cast_continuity import (
 from dialogue_loop import board, indexed_frames
 from media_tools import read, save
 from omni_story.agent.tool_contract import call_receipts
-from handoff import check_list
+from handoff import gap_scope, check_list
 
 S = {"type": "string", "minLength": 1}
 I = {"type": "integer", "minimum": 0}
@@ -43,13 +43,18 @@ def choose(gateway, root, film, group, reference, catalog):
     if saved.exists() and read(saved).get("confirmed"):
         return read(saved)
     windows = catalog["windows"]
-    groups = main_groups(reference)
+    groups = casting_groups(reference)
     allowed = {s["id"]: list(s["people"]) for s in reference["scenes"]}
     for turn in reference.get("turns", []):
         for role in (turn["speaker"], turn["listener"]):
             if role != "?" and role not in allowed[turn["scene"]]:
                 allowed[turn["scene"]].append(role)
     prior = read(folder / "windows.json")
+    nominations = [
+        p
+        for page in sorted(folder.parent.glob("page*.json"))
+        for p in read(page)["picks"]
+    ]
     sampled = {}
     sheets = {}
 
@@ -103,6 +108,10 @@ def choose(gateway, root, film, group, reference, catalog):
                     "scene": S,
                     "role": S,
                     "look": S,
+                    "actor_id": {
+                        **S,
+                        "description": "与该可见外观对应的目录ID；目录不可辨或不准确可填 ?",
+                    },
                     "window": S,
                     "frame": I,
                     "visible": S,
@@ -177,7 +186,7 @@ def choose(gateway, root, film, group, reference, catalog):
             "你是唯一的剪辑师。从全库选择能重新配原对白的演员组合。当前提名只是起点。比较实帧，各主场共用人物须有同一可见外观，换搭档也要有肉眼可见的区别。"
             "截图下方的编号是源帧。look是你给演员起的稳定外观名；同一人沿用同一名，visible说清该帧究竟看见什么。"
             "目录标签可能错，实帧优先。过场、单人特写、反应镜可以组合。若眼前素材拼不出关系，可按已选人物搜其他搭档；"
-            "优先能交代各场互动的实帧。地点和道具可替换，原场地不必再搜。搜索会显示命中窗的实帧，若够用可以马上交接。无解可带缺口。"
+            "对白看谁与谁交谈；纯画面看同一人是否真的做了能承接前文的事。地点和道具可替换，原场地不必再搜。搜索会显示命中窗的实帧，若够用可以马上交接。无解可带缺口。"
             + compact(
                 {
                     "main_scenes": reference["scenes"],
@@ -188,6 +197,10 @@ def choose(gateway, root, film, group, reference, catalog):
                         [search, inspect, submit],
                     ),
                     "shared": shared_roles(groups),
+                    "全库已提名的替代表现": [
+                        {"id": n["id"], "use": n["use"]} for n in nominations
+                    ],
+                    "所需可见角色": groups,
                     "catalog_size": len(windows),
                     "common_pairs": catalog_pairs(windows),
                     "unverified_draft": prior if i == 0 else None,
@@ -201,7 +214,14 @@ def choose(gateway, root, film, group, reference, catalog):
                     "all_viewed_windows": sampled,
                     "recent_hits": list(results.items())[-24:],
                     "seen_window_lengths": {k: windows[k]["frames"] for k in sampled},
-                    "recent_actions": [e["tool"] for e in events[-4:]],
+                    "recent_actions": [
+                        {"tool": e["tool"], "ids": e["args"].get("ids", [])}
+                        for e in events[-4:]
+                    ],
+                    "实际可用": gateway.case_budget.snapshot()
+                    if gateway.case_budget
+                    else None,
+                    "交接说明": "可直接引用前轮已看片的源帧确认。重看片前说明新增要核实的疑点。未验证处可部分交接；保留正式剪辑和复看额度。",
                     "remaining_decisions": 14 - i,
                 }
             )
@@ -235,6 +255,15 @@ def choose(gateway, root, film, group, reference, catalog):
                 args["picks"] = list(merged.values())
                 check_list(args, sampled, 4, ["use", "evidence"], require_gap=True)
                 selected = {v["id"] for v in args["picks"]}
+                for p in args["proof"]:
+                    if (
+                        p["window"] in windows
+                        and p["actor_id"] != "?"
+                        and p["actor_id"] not in windows[p["window"]]["people"]
+                    ):
+                        raise ValueError(
+                            f"源窗 {p['window']} 包含 {windows[p['window']]['people']}，不确定可填 ?"
+                        )
                 validate_cast_proof(
                     args["proof"],
                     groups,
@@ -254,6 +283,8 @@ def choose(gateway, root, film, group, reference, catalog):
                 [sheets[k] for k in active],
                 history=history,
                 batch_searches=True,
+                text_only_repairs=True,
+                grow_truncated_output=True,
             )
         except UnresolvedDraft as exc:
             history = exc.history
@@ -280,6 +311,7 @@ def choose(gateway, root, film, group, reference, catalog):
             result = {
                 **args,
                 "confirmed": True,
+                "gap_scope": gap_scope(args, reference["scenes"]),
                 "viewed_windows": {
                     k: {
                         "sampled": v,

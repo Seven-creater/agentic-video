@@ -18,7 +18,8 @@ def prepare(directory, film, group):
         "reference": reference,
         "windows": frozen,
         "nominations": [
-            {"picks": [row["id"] for row in page["picks"]]} for page in pages
+            {"picks": [row["id"] for row in page["picks"]], "evidence": page["picks"]}
+            for page in pages
         ],
     }
     assets = load_assets([row["id"] for row in picks])

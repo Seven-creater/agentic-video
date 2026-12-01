@@ -27,6 +27,16 @@ def main_groups(reference):
     return groups
 
 
+def casting_groups(reference):
+    """Visual scenes can carry a recurring actor without containing any dialogue."""
+    groups = main_groups(reference)
+    for scene in reference.get("scenes", []):
+        people = [p for p in scene.get("people", []) if p != "?"]
+        if scene["kind"] == "main" and scene.get("mode") != "narration" and people:
+            groups.setdefault(scene["id"], people)
+    return groups
+
+
 def shared_roles(groups):
     roles = Counter(role for group in groups.values() for role in group)
     return [r for r, n in roles.items() if n > 1]
@@ -40,9 +50,25 @@ def catalog_pairs(windows):
     return [[a, b, n] for (a, b), n in counts.most_common(36)]
 
 
-def window_search(windows, actors, query, offset=0, limit=12):
+def window_search(windows, actors, query, offset=0, limit=12, bindings=()):
     terms = set(re.findall(r"(?=([\u3400-\u9fff]{2}))", query.lower()))
     known = {actor for item in windows.values() for actor in item["people"]}
+    mapping = {
+        row["role"]: row["actor_id"]
+        for row in bindings
+        if row.get("actor_id") in known
+        and row["role"] in actors
+        and row["role"] not in known
+    }
+    if mapping:
+        resolved = list(dict.fromkeys(mapping.get(actor, actor) for actor in actors))
+        result = window_search(windows, resolved, query, offset, limit)
+        return {
+            **result,
+            "requested_actors": actors,
+            "bound_catalog_actors": mapping,
+            "resolved_actors": resolved,
+        }
     unknown = sorted(set(actors)-known)
     if unknown:
         # Keep exact results separate. Alternative windows may be inspected, never auto-selected.
@@ -91,15 +117,24 @@ def search_memory(events, windows, pool, cuts):
     seen_queries = {}
     used = {c["source"] for c in cuts}
     for event in events:
+        receipt = event.get("result", {})
         if event["tool"] == "parallel_search":
-            queries = [q["args"] for q in event["args"]["queries"]]
+            jobs = [
+                (q["args"], receipt.get("individual_results", {}).get(q.get("id")))
+                for q in event["args"]["queries"]
+            ]
         elif event["tool"] == "search_windows":
-            queries = [event["args"]]
+            jobs = [(event["args"], receipt)]
         else:
             continue
-        for q in queries:
+        for q, hits in jobs:
             key = (tuple(q["actors"]), q["query"], q["offset"])
-            hits = window_search(windows, q["actors"], q["query"], q["offset"])
+            if not hits or "windows" not in hits:
+                if (
+                    receipt
+                ):  # An executed failure cannot be reinterpreted as a later success.
+                    continue
+                hits = window_search(windows, q["actors"], q["query"], q["offset"])
             candidates = hits["windows"]
             seen_queries[key] = {
                 "query": q,
@@ -111,16 +146,23 @@ def search_memory(events, windows, pool, cuts):
     return list(seen_queries.values())[-4:]
 
 
-def parallel_search(windows, queries):
+def parallel_search(windows, queries, bindings=()):
     return {
         "individual_results": {
-            q["id"]: window_search(windows, q["args"]["actors"], q["args"]["query"], q["args"]["offset"]) for q in queries
+            q["id"]: window_search(
+                windows,
+                q["args"]["actors"],
+                q["args"]["query"],
+                q["args"]["offset"],
+                bindings=bindings,
+            )
+            for q in queries
         }
     }
 
 
 def validate_cast_proof(rows, groups, sampled, selected, partial, allowed=None):
-    seen, appearances = {}, {}
+    seen, appearances, identities = {}, {}, {}
     missing = {(scene, role) for scene, roles in groups.items() for role in roles}
     for row in rows:
         scene, role, look, window, frame = (
@@ -143,14 +185,29 @@ def validate_cast_proof(rows, groups, sampled, selected, partial, allowed=None):
         identity = re.sub(r"[（(]同一外观[）)]$", "", look.strip()).strip()
         if not identity:
             raise ValueError("需可辨认的演员外观")
-        if role in appearances and appearances[role] != identity:
+        actor_id = row.get("actor_id", "?")
+        if actor_id != "?":
+            if role in identities and identities[role] != actor_id:
+                raise ValueError(
+                    f"{role} 的角色证据引用了不同演员 {identities[role]} 与 {actor_id}"
+                )
+            if any(r != role and code == actor_id for r, code in identities.items()):
+                raise ValueError(f"{actor_id} 已用于另一角色，无法区分")
+        if (
+            role in appearances
+            and appearances[role] != identity
+            and (actor_id == "?" or identities.get(role) != actor_id)
+        ):
             raise ValueError(
                 f"{role} 跨场换了外观 {appearances[role]} / {look}。换窗、用相同视觉身份或保留缺口"
             )
         key = (scene, identity)
         if key in seen and seen[key] != role:
             raise ValueError(f"{scene} 中两个不同互动角色使用同一外观")
-        seen[key], appearances[role] = role, identity
+        seen[key] = role
+        appearances.setdefault(role, identity)
+        if actor_id != "?":
+            identities[role] = actor_id
         missing.discard((scene, role))
     if missing and not partial:
         raise ValueError(f"以下主场人物缺少来源 {sorted(missing)}")

@@ -5,6 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 from media_tools import read, save
+from request_budget import RATE_LIMITED, response_status
 
 
 def summarize(root):
@@ -25,9 +26,11 @@ def summarize(root):
         reply = envelope["response"]
         target["provider_seconds_sum"] += envelope.get("seconds", 0)
         target["responses"] += 1
-        usage = reply.get("usage", {})
+        usage = reply.get("usage") or {}
         if type(usage.get("total_tokens")) is int:
             target["tokens"] += usage["total_tokens"]
+        elif response_status(reply) == RATE_LIMITED:
+            target["rate_limited_without_usage"] += 1
         else:
             target["unknown_usage"] += 1
         if not reply.get("choices"):

@@ -27,12 +27,13 @@ from media_tools import (
     save,
     sha,
     subrows,
+    repeated_source_ranges,
 )
 from model_request import Gateway
 from omni_story.agent.tool_contract import call_receipts
 from omni_story.library.dialogue_mouth_tracks import rendered_mouths_by_actor
 from speech_evidence import prepare
-from speaker_focus import focus_read, attribution
+from speaker_focus import focus_read, attribution, observed_role, actor_labels
 from render_witness import compare, stop_observations
 from task_context import (
     narrative,
@@ -41,6 +42,39 @@ from task_context import (
     decision_experience,
     used_facts,
 )
+
+
+def use_full_frame_observations(slots, looks):
+    for key, slot in slots.items():
+        obs = looks.get(key, {})
+        slot["primary"] = obs.get("primary", "?")
+        slot["loopable"] = bool(
+            slot["stable"] and obs.get("replay_motion") == "stationary_speech"
+        )
+
+
+def dialogue_gaps(scores, focus, witnesses, line_reviews=()):
+    reviews = {e["line"]: e for e in line_reviews if "line" in e}
+    pending = []
+    for row, view in zip(scores, focus):
+        n = row["line"]
+        review = reviews.get(n, {})
+        reaction = review.get("use") == "reaction" and review.get(
+            "attributed_role"
+        ) == row.get("role")
+        if (
+            review.get("restart") == "visible"
+            or view["conflict"]
+            or (
+                not reaction
+                and (
+                    not view["clear"]
+                    or (not row["expected_frames"] and not witnesses.get(str(n)))
+                )
+            )
+        ):
+            pending.append(n)
+    return pending
 
 
 def apply_lines(parent, lines, actions, slots, pool, total):
@@ -79,6 +113,10 @@ def apply_lines(parent, lines, actions, slots, pool, total):
             if slot["actor"] != line["role"]:
                 raise ValueError(
                     f"句{idx + 1}需要 {line['role']}，口型片段 {key} 属于 {slot['actor']}"
+                )
+            if slot.get("primary") not in (None, "?", line["role"]):
+                raise ValueError(
+                    f"段 {key} 全画面主要动嘴者为 {slot['primary']}，与 {line['role']} 冲突，可改用其他证据或保留原镜"
                 )
             size = slot["end"] - slot["start"]
             default = need if idx2 == len(act["uses"]) - 1 else min(need, size)
@@ -321,6 +359,8 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 )
             save(inputs / "sources.json", pool)
         while not now["frozen"] and len(now["events"]) < now.get("step_limit", 8):
+            use_full_frame_observations(slot_map, looks)
+            save(folder / "speech-slots.json", slot_map)
             version = now["version"]
             film = folder / f"v{version}.mp4"
             stats_file = folder / f"v{version}-mouths.json"
@@ -403,7 +443,43 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             )
             available_experience = decision_experience(transfer, tools)
 
+            current_line_reviews = [
+                e["result"]
+                for e in now["events"]
+                if e["tool"] == "review_dialogue_line"
+                and e["result"].get("version") == version
+                and e["result"].get("media_sha")
+            ]
+            repetitions = repeated_source_ranges(now["cuts"])
+            reviewed_replay = {
+                v.get("line")
+                for v in current_line_reviews
+                if v.get("restart") == "natural"
+            }
+            replay_checks = [
+                n
+                for n, line in enumerate(lines, 1)
+                if n not in reviewed_replay
+                and any(
+                    c["out"][0] < line["out"][1] and c["out"][1] > line["out"][0]
+                    for c in repetitions
+                )
+            ]
+
             def validate(name, args):
+                gaps = dialogue_gaps(scores, focus, witnesses, current_line_reviews)
+                if (
+                    name == "finish_dialogue"
+                    and args["status"] == "complete"
+                    and replay_checks
+                ):
+                    raise ValueError(
+                        f"实际重复的源区间涉及句 {replay_checks}，需要本版连续播放观察或带缺口停止"
+                    )
+                if name == "finish_dialogue" and args["status"] == "complete" and gaps:
+                    raise ValueError(
+                        f"句 {gaps} 的全画面说者与源嘴部证据未闭合；可选择带缺口停止，或自主复看、调整、补搜"
+                    )
                 if name == "edit_dialogue_lines":
                     apply_lines(
                         now["cuts"], lines, args["edits"], slot_map, pool, total
@@ -489,10 +565,13 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 + compact(
                     {
                         "当前版本": version,
+                        "实际连续重播的区间": repetitions,
+                        "待原速核对重播的句": replay_checks,
                         "参考意图": story,
                         "角色与库标签": {
                             c["role"]: {
                                 "选定外观": c["actor"],
+                                "该角色的目录ID": c.get("actor_id", "?"),
                                 "证据窗口": c["source"],
                                 "该窗所有实际标签": catalog["windows"][c["source"]][
                                     "people"
@@ -507,6 +586,9 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                         else "本次实验固定素材池",
                         "剩余额度": {
                             **gw.budgets["mouth-"].snapshot(),
+                            "片内当前可用": gw.case_budget.snapshot()
+                            if gw.case_budget
+                            else None,
                             "含本轮的决策步数": now.get("step_limit", 8)
                             - len(now["events"]),
                         },
@@ -580,7 +662,11 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             now["seen_version"] = version
             if name == "search_windows":
                 receipt = window_search(
-                    catalog["windows"], args["actors"], args["query"], args["offset"]
+                    catalog["windows"],
+                    args["actors"],
+                    args["query"],
+                    args["offset"],
+                    bindings=state["cast"],
                 )
                 found = set(receipt["windows"]) | set(
                     receipt.get("suggested_windows", {})
@@ -638,10 +724,16 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     view = checked_json(
                         gw,
                         observe_key,
-                        '只报告实际观感、主要发言者外观、重复与不确定。JSON {"observation":"画面和声音依据"}',
+                        "按连续播放观察，不提示台词。谁在说或能从上下文归属谁？正常听者反应镜可认可。"
+                        "JSON 含 observation=实际依据，appearance=实际说者外观或?（已知外观可照录），"
+                        "use=speaker/reaction/unknown，restart=natural/visible/unknown。仅人物正常原地开口循环算natural。"
+                        + compact(list(actor_labels(actors).values())),
                         lambda d: (
                             isinstance(d.get("observation"), str)
                             and bool(d["observation"].strip())
+                            and bool(d.get("appearance"))
+                            and d.get("use") in ("speaker", "reaction", "unknown")
+                            and d.get("restart") in ("natural", "visible", "unknown")
                         ),
                         [clip],
                     )
@@ -649,6 +741,8 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                         "version": version,
                         "out": [a, b],
                         "media_sha": sha(clip),
+                        "line": n,
+                        "attributed_role": observed_role(view["appearance"], actors),
                         **view,
                     }
                 except BudgetExceeded as e:
@@ -738,7 +832,9 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             for l in final_scores
             if not l["expected_frames"] and not poses.get(str(l["line"]))
         ]
-        missing_primary = [l["line"] for l in final_focus if not l["clear"]]
+        missing_primary = [
+            l["line"] for l in final_focus if not l["clear"] or l["conflict"]
+        ]
         save(
             folder / "dialogue-frozen.json",
             {
@@ -749,11 +845,24 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 "attribution": final_focus,
                 "status": now.get("status", "incomplete"),
                 "reason": now.get("reason"),
-                "render_evidence": stop_observations(final_scores,final_focus,now.get("reason"),total),
+                "render_evidence": stop_observations(
+                    final_scores, final_focus, now.get("reason"), total
+                ),
                 "pose_evidence": poses,
                 "pending_motion": missing_motion,
                 "pending_primary": missing_primary,
-                "pending": sorted(set(missing_motion + missing_primary)),
+                "pending": dialogue_gaps(
+                    final_scores,
+                    final_focus,
+                    poses,
+                    [
+                        e["result"]
+                        for e in now["events"]
+                        if e["tool"] == "review_dialogue_line"
+                        and e["result"].get("version") == now["version"]
+                    ],
+                ),
+                "source_restarts": repeated_source_ranges(now["cuts"]),
             },
         )
         return now

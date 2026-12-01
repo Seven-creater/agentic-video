@@ -61,6 +61,94 @@ def apply(parent, ranges, changes, duration):
     return result
 
 
+def merge_reread(parent, proposed, checks, duration):
+    """Only witnessed boundaries and contained turns can change the global record."""
+    from reference_understanding import validate
+
+    ranges = blocks(checks)
+
+    def contains(a, b):
+        return any(lo - 0.04 <= a <= b <= hi + 0.04 for lo, hi in ranges)
+
+    old = {s["id"]: s for s in parent["scenes"]}
+    new = {s["id"]: s for s in proposed["scenes"]}
+    merged = deepcopy(parent)
+    if parent["scenes"] and proposed["scenes"]:
+        for edge, fn in (("a", min), ("b", max)):
+            a = fn(s[edge] for s in parent["scenes"])
+            b = fn(s[edge] for s in proposed["scenes"])
+            if (edge == "a" and b - a > 0.05) or (edge == "b" and a - b > 0.05):
+                raise ValueError(
+                    "原片已登记的起止覆盖缩短，需保留原段或把余下范围单列为未知"
+                )
+    for sid in old.keys() | new.keys():
+        before, after = old.get(sid), new.get(sid)
+        if before and after:
+            for edge in ("a", "b"):
+                a, b = sorted([before[edge], after[edge]])
+                if b - a > 0.04 and not contains(a, b):
+                    raise ValueError(
+                        f"场次 {sid} 的原片边界 {a:g}..{b:g} 超出已看范围 {ranges}"
+                    )
+        elif not contains((before or after)["a"], (before or after)["b"]):
+            raise ValueError(f"未观察的场次 {sid} 不能删除或新增")
+    merged["scenes"] = []
+    for after in proposed["scenes"]:
+        before = old.get(after["id"])
+        if before and not contains(before["a"], before["b"]):
+            scene = dict(before, a=after["a"], b=after["b"])
+            if after != before:
+                scene["local_observations"] = [
+                    {
+                        "out_seconds": [max(lo, scene["a"]), min(hi, scene["b"])],
+                        "evidence": after["evidence"],
+                    }
+                    for lo, hi in ranges
+                    if lo < scene["b"] and scene["a"] < hi
+                ]
+        else:
+            scene = dict(after)
+        merged["scenes"].append(scene)
+    protected = [t for t in parent["turns"] if not contains(t["a"], t["b"])]
+    incoming = [t for t in proposed["turns"] if contains(t["a"], t["b"])]
+    if any(
+        t["a"] < p["b"] and p["a"] < t["b"] and t["scene"] == p["scene"]
+        for t in incoming
+        for p in protected
+    ):
+        raise ValueError("局部发言与范围外保留的原发言重叠")
+    merged["turns"] = sorted(protected + incoming, key=lambda t: (t["a"], t["b"]))
+    needed = {p for scene in merged["scenes"] for p in scene["people"]}
+    needed.update(t[k] for t in incoming for k in ("speaker", "listener"))
+    known = {p["id"] for p in merged["cast"]}
+    merged["cast"].extend(p for p in proposed["cast"] if p["id"] in needed - known)
+
+    # A local look can establish a narrative link for a witnessed participant. It
+    # cannot silently recast people who never appear in the supplied excerpts.
+    viewed = {
+        p
+        for s in proposed["scenes"]
+        if any(lo < s["b"] and s["a"] < hi for lo, hi in ranges)
+        for p in s["people"]
+    }
+    proposals = {r["id"]: r for r in proposed["cast"]}
+    for person in merged["cast"]:
+        update = proposals.get(person["id"], {})
+        if person["id"] in viewed and "narrative_role" in update:
+            person.update(
+                narrative_role=update["narrative_role"],
+                casting_evidence=update.get("casting_evidence", ""),
+            )
+    if any("narrative_role" in p for p in merged["cast"]):
+        from reference_understanding import check_narrative_cast
+
+        check_narrative_cast(merged)
+    merged["checks"] = proposed["checks"]
+    strict = all("mode" in row for row in parent["scenes"] + parent["turns"])
+    validate(merged, "structured", duration, require_modes=strict)
+    return merged
+
+
 def run(root,folder,key):
     cfg=read(folder/'input.json');parent=read(folder/'structured-first.json')
     if not parent['accepted']:

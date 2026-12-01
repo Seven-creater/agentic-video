@@ -1,6 +1,7 @@
 """Single GLM search, trial, timeline and review loop over a fixed audio clock."""
 
 import argparse
+import json
 import os
 import shutil
 from pathlib import Path
@@ -26,7 +27,6 @@ from task_context import (
 )
 from cast_continuity import (
     main_groups,
-    shared_roles,
     timeline_coverage,
     window_search,
     parallel_search,
@@ -76,8 +76,148 @@ def source_overlaps(cuts, sources):
     return issues
 
 
+def cut_evidence(cuts, notes):
+    result = []
+    pos = 0
+    for cut in cuts:
+        source, start, length = cut["source"], cut["start"], cut["frames"]
+        note = notes.get(source, {})
+        events = note.get("observed", note).get("events", [])
+        used = [
+            {
+                "source_frames": [
+                    max(start, e["out"][0]),
+                    min(start + length, e["out"][1]),
+                ],
+                "seen": e["seen"],
+            }
+            for e in events
+            if start < e["out"][1] and e["out"][0] < start + length
+        ]
+        result.append(
+            {
+                "out": [pos, pos + length],
+                "source": source,
+                "in": [start, start + length],
+                "observed_in_cut": used,
+                "proposed_use": note.get("proposed", {}).get("use"),
+            }
+        )
+        pos += length
+    return result
+
+
+def expected_speakers(cues, reference):
+    modes = {s["id"]: s.get("mode", "unknown") for s in reference.get("scenes", [])}
+    return {
+        i: sorted(
+            {
+                t["speaker"]
+                for t in reference.get("turns", [])
+                if t.get("mode", modes.get(t["scene"]))
+                not in ("narration", "visual", "unknown")
+                and t.get("speaker") not in (None, "?")
+                and round(t["a"] * 30) < b
+                and a < round(t["b"] * 30)
+            }
+        )
+        for i, (a, b) in enumerate(cues, 1)
+    }
+
+
+def pending_scenes(story, reviews, version):
+    pending = []
+    for scene in story.get("scenes", []):
+        if scene.get("kind", "main") != "main":
+            continue
+        spans = []
+        for rec in reviews:
+            if rec["version"] != version:
+                continue
+            for finding in rec["observed"].get("scene_findings", []):
+                if finding["id"] != scene["id"]:
+                    continue
+                a, b = finding.get("inspected_out", rec["out"])
+                # A later view supersedes only its own interval.
+                spans = [
+                    (u, v)
+                    for lo, hi in spans
+                    for u, v in ((lo, min(a, hi)), (max(b, lo), hi))
+                    if u < v
+                ]
+                if finding["status"] == "supported":
+                    spans.append((a, b))
+        end = round(scene.get("a", 0) * 30)
+        for lo, hi in sorted(spans):
+            if lo > end + 1:
+                break
+            end = max(end, hi)
+        if not spans or end < round(scene.get("b", 0) * 30) - 1:
+            pending.append(scene["id"])
+    return pending
+
+
+def scoped_findings(rows, ranges, left):
+    if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+        raise ValueError("scene_findings 需逐场列出")
+    local = [r for r in rows if r.get("id") in ranges]
+    if len(local) != len(ranges) or {r["id"] for r in local} != set(ranges):
+        raise ValueError(f"逐场各报告一次，本次需 {list(ranges)}")
+    findings = []
+    for row in local:
+        lo, hi = ranges[row["id"]]
+        at, status = row.get("frame"), row.get("status")
+        if (
+            status not in ("supported", "gap", "unknown")
+            or not isinstance(row.get("seen"), str)
+            or not row["seen"].strip()
+        ):
+            raise ValueError("场次需有观察状态和具体所见")
+        if isinstance(at, str):
+            try:
+                at = json.loads(at)
+            except ValueError:
+                pass
+        if type(at) is int and lo <= at < hi:
+            start, end = at, at + 1
+        elif (
+            isinstance(at, list)
+            and len(at) == 2
+            and all(type(n) is int for n in at)
+            and lo <= at[0] < at[1] <= hi
+        ):
+            start, end = at
+        elif at is None and status in ("gap", "unknown"):
+            start = end = None
+        else:
+            raise ValueError(
+                f"{row['id']} 需在局部 [{lo},{hi}) 给出整数帧或半开帧范围；明确缺失或未知可填 null"
+            )
+        findings.append(
+            {
+                **row,
+                "frame": left + start if start is not None else None,
+                "evidence_out": [left + start, left + end]
+                if start is not None
+                else None,
+                "inspected_out": [left + lo, left + hi],
+            }
+        )
+    return findings
+
+
 def read_window(
-    folder, version, sources, cues, left, right, silent, ask_json, tag, story=None
+    folder,
+    version,
+    sources,
+    cues,
+    left,
+    right,
+    silent,
+    ask_json,
+    tag,
+    story=None,
+    cast=(),
 ):
     film = folder / f"v{version}.mp4"
     clip = folder / (tag + ".mp4")
@@ -100,13 +240,30 @@ def read_window(
     local_cues = {
         i: [max(a, left) - left, min(b, right) - left] for i, (a, b) in relevant.items()
     }
+    scene_ranges = {
+        s["id"]: [
+            max(left, round(s["a"] * 30)) - left,
+            min(right, round(s["b"] * 30)) - left,
+        ]
+        for s in (story or {}).get("scenes", [])
+        if "a" in s and round(s["a"] * 30) < right and left < round(s["b"] * 30)
+    }
     msg = (
         "只看本段实际成片。按编号说明可辨识的说者或未知、同伴和画面依据。允许反应镜。"
         "报告显著动作是否从头重复，以及实际出现的事件或人物关系是否清楚。本段首帧为0，30帧每秒。依据请在下表对应句子的片段内帧范围中选，左右端分别含和不含。"
         '输出 {"lines":[{"n":句号,"who":"外观或未知","evidence":"具体所见","out":[起,止]}],"issues":"问题及位置或无"}。'
+        + "每句另填 role=实际可归属的话音角色ID或?，use=speaker/reaction/voiceover/unknown；反应镜仅在上下文清楚时写可归属的发言人。"
+        "另给 scene_findings，只为本段表中各场次填一项 {id,status:supported/gap/unknown,frame:局部整数帧或半开帧范围,seen:谁做了什么或具体缺口}。明确缺失或未知可填 null。"
+        "看所采用的演员，原人物造型、场地和道具可以替换。只有足以看懂本场主要关系及行动才填supported，主要关系或行动看不懂、换演员或明显动作重播都要定位；允许不同道具、地点和动作表达同一段叙事。"
         + compact(
             {
-                "任务形态": (story or {}).get("scenes", []),
+                "采用的外观": {v["role"]: v["actor"] for v in cast},
+                "本段可见场次帧": scene_ranges,
+                "任务形态": [
+                    s
+                    for s in (story or {}).get("scenes", [])
+                    if s["id"] in scene_ranges
+                ],
                 "口径": "画外音或纯画面区间，who 可填画外音或无画内发言者。按画面叙事举证。",
                 "clip_frames": right - left,
                 "fps": 30,
@@ -124,7 +281,13 @@ def read_window(
             relevant
         ):
             raise ValueError("句号缺失或重复")
+        scoped_findings(obj.get("scene_findings", []), scene_ranges, left)
         for row in rows:
+            if cast and (
+                row.get("role") not in {v["role"] for v in cast} | {"?"}
+                or row.get("use") not in ("speaker", "reaction", "voiceover", "unknown")
+            ):
+                raise ValueError("role 填实际发言归属或 ?，use 填镜头用途")
             out = row.get("out", [])
             a, b = local_cues[row["n"]]
             if (
@@ -143,6 +306,14 @@ def read_window(
     observed = ask_json(tag, msg, [clip], limit=2500, validate=valid)
     observed = {
         **observed,
+        "scene_findings": scoped_findings(
+            observed.get("scene_findings", []), scene_ranges, left
+        ),
+        "outside_review_scene_ids": [
+            s.get("id")
+            for s in observed.get("scene_findings", [])
+            if s.get("id") not in scene_ranges
+        ],
         "lines": [
             {**row, "clip_out": row["out"], "out": [left + n for n in row["out"]]}
             for row in observed["lines"]
@@ -182,9 +353,11 @@ def read_window(
     )
 
 
-def remaining(cues, reviews, version):
+def remaining(cues, reviews, version, expected=None):
     pending = []
     for i, (a, b) in enumerate(cues, 1):
+        if expected is not None and not expected.get(i):
+            continue
         spans = []
         for rec in reviews:
             if rec["version"] != version or rec["silent"]:
@@ -192,6 +365,17 @@ def remaining(cues, reviews, version):
             for line in rec["observed"]["lines"]:
                 if (
                     line["n"] != i
+                    or (
+                        expected is not None
+                        and (
+                            line.get("role") not in expected[i]
+                            or line.get("use") not in ("speaker", "reaction")
+                            or (
+                                line.get("use") == "speaker"
+                                and line["who"] in ("画外音", "无画内发言者", "旁白")
+                            )
+                        )
+                    )
                     or not identified(line["who"])
                     or not identified(line["evidence"])
                 ):
@@ -242,6 +426,17 @@ def preserved_reviews(reviews, version, film_sha, changed, cues, total):
         if intact(a, b):
             carried.append(copy)
             continue
+        for s in rec["observed"].get("scene_findings", []):
+            lo, hi = s.get("inspected_out", [a, b])
+            if intact(lo, hi):
+                carried.append(
+                    {
+                        **copy,
+                        "out": [lo, hi],
+                        "observed": {"lines": [], "scene_findings": [s]},
+                        "inherited_scope": "unchanged_scene_only",
+                    }
+                )
         for line in rec["observed"]["lines"]:
             first, last = cues[line["n"] - 1]
             left, right = max(a, first), min(b, last)
@@ -282,7 +477,12 @@ def freeze_state(folder, state, cues):
             "version": state["version"],
             "file": str(file) if file.exists() else None,
             "sha256": sha(file) if file.exists() else None,
-            "pending": remaining(cues, state["reviews"], state["version"]),
+            "pending": remaining(
+                cues, state["reviews"], state["version"], state.get("expected_speakers")
+            ),
+            "pending_scenes": pending_scenes(
+                state.get("story", {}), state["reviews"], state["version"]
+            ),
             "cuts": state["cuts"],
         },
     )
@@ -305,14 +505,21 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
     initial = read(r / "initial-pool.json")
     role_ids, speakers = reference_roles(common["reference"])
     groups = main_groups(common["reference"])
-    check_ensemble = bool(shared_roles(groups))
+    check_ensemble = any(len(g) >= 2 for g in groups.values())
     handoff = common["windows"] if isinstance(common.get("windows"), dict) else {}
     proof = handoff.get("proof", [])
     story = narrative(common["reference"])
+    nominations = {
+        n["id"]: n
+        for page in common.get("nominations", [])
+        for n in page.get("evidence", [])
+    }
     context = {
         "narrative": story,
+        "可回看的提名及叙事用途": {k: v["use"] for k, v in nominations.items()},
         "reference": common["reference"],
         "selected_cast_evidence": proof,
+        "gap_scope": handoff.get("gap_scope", {}),
         "source_windows_already_inspected": handoff.get("viewed_windows", {}),
         "handoff_gap": (common.get("windows") or {}).get("gap")
         if isinstance(common.get("windows"), dict)
@@ -357,6 +564,8 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             "status": "running",
         }
         save(stored, state)
+    state["expected_speakers"] = expected_speakers(cues, common["reference"])
+    state["story"] = story
     if state["status"] != "running" and not (folder / "frozen.json").exists():
         freeze_state(folder, state, cues)
     if state["status"] == "rejected" and resume_rejected:
@@ -438,7 +647,11 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
     pool = state["pool"]
     for k, v in pool.items():
         item = lib["windows"][k]
-        v.update(source_sha=item["source_sha"], origin_seconds=item["start"])
+        v.update(
+            source_sha=item["source_sha"],
+            origin_seconds=item["start"],
+            people=item["people"],
+        )
 
     def request(tag, question, media=(), limit=1600, validate=None):
         return ask(label + "-" + tag, question, media, limit, validate)
@@ -465,12 +678,20 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             "type": "object",
             "properties": {
                 "role": {"type": "string", "enum": role_ids} if role_ids else S,
-                "actor": S,
+                "actor": {
+                    **S,
+                    "description": "一个稳定外观名，沿用已看的选角 proof.look",
+                },
+                "actor_id": {
+                    **S,
+                    "description": "该演员的单一目录 ID；未知或目录错写 ?",
+                },
+                "recast_evidence": {"type": "string"},
                 "source": source,
                 "frame": I,
                 "evidence": S,
             },
-            "required": ["role", "actor", "source", "frame", "evidence"],
+            "required": ["role", "actor", "actor_id", "source", "frame", "evidence"],
             "additionalProperties": False,
         }
         cast = {
@@ -544,7 +765,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                     version_key,
                 )
             )
-        if check_ensemble and label != "A":
+        if label != "A":
             schemas.append(
                 fn(
                     "search_windows",
@@ -604,7 +825,8 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                     ),
                 ]
             )
-        pending = remaining(cues, state["reviews"], version)
+        pending = remaining(cues, state["reviews"], version, state["expected_speakers"])
+        story_gaps = pending_scenes(story, state["reviews"], version)
         pool_view = {
             k: {
                 "frames": v["frames"],
@@ -614,7 +836,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             for k, v in pool.items()
         }
         supplement_pages, supplement_frames = [], {}
-        if version >= 0 and check_ensemble:
+        if version >= 0 and label != "A":
             from assets import recently_added_frames
 
             supplement_pages, supplement_frames = recently_added_frames(
@@ -633,9 +855,17 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 else {}
             ),
             "任务": context,
+            "缺少叙事证据的场次": story_gaps,
+            "本版逐场所见": [
+                v
+                for e in state["reviews"]
+                if e["version"] == version
+                for v in e["observed"].get("scene_findings", [])
+            ][-12:],
             "素材": pool_view,
             "版": version,
             "已剪": oldcuts,
+            "各刀实际覆盖的动作": cut_evidence(oldcuts, state["notes"]),
             "上次试剪": state["trial"],
             "未完成带声辨认的句号": pending,
             "近期行动": [
@@ -649,7 +879,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             "各组已检索素材拍到了谁及是否真正用到": search_memory(
                 state["events"], lib["windows"], pool, oldcuts
             )
-            if check_ensemble
+            if label != "A"
             else [],
             "每场已举证源窗的无重复时长上限": pool_duration(
                 common["reference"], proof, pool
@@ -669,8 +899,10 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 if review["version"] == version
             ][-5:],
             "尚缺逐帧证据的句": pending,
+            "缺口搜索口径": "同款物件搜不到时，核对先前提名里有没有同一演员的替代动作。命中文字目录不等于看过或穷尽可剪方案。",
             "停止依据": "区间检出和跨场判断可能漏检；结合已看成片、实际缺口和成本，自主决定是否提交。",
             "本轮预算": gw.budgets[prefix + "-" + label + "-"].snapshot(),
+            "片内当前可用": gw.case_budget.snapshot() if gw.case_budget else None,
             "成本说明": "每次决策至少1次模型请求，看片通常再用1次；试剪最多3次新看片。已有素材可以直接首剪，保留带声复看与停止的额度。",
             "重用源帧供判断": source_overlaps(oldcuts, pool),
         }
@@ -692,21 +924,25 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             if name == "recall_action" and not 0 <= args["step"] < len(state["events"]):
                 raise ValueError("无此轮回执")
             if name == "submit_timeline":
-                validate_bindings(args["cast"], pool, role_ids, speakers)
+                validate_bindings(args["cast"], pool, role_ids, speakers, proof)
                 edit_from_endpoints(args["cuts"], total, pool)
             elif name == "recast_or_recut_trial":
-                validate_bindings(args["cast"], pool, role_ids)
+                validate_bindings(args["cast"], pool, role_ids, proof=proof)
                 trial_cuts(args, pool)
             elif (
                 name == "finish"
                 and args["status"] == "complete"
                 and (
                     version < 0
+                    or pending
+                    or story_gaps
+                    or (state.get("ensemble") or {}).get("feasible_from_visible_pairs")
+                    is False
                     or not any(r["version"] == version for r in state["reviews"])
                 )
             ):
                 raise ValueError(
-                    f"当前版 {version} 没有成片复看回执。可看片或带缺口结束"
+                    f"版本 {version} 未核清。对白{pending}，场次{story_gaps}，角色关系{(state.get('ensemble') or {}).get('missing_declared_roles')}。可重看/调整，或选 incomplete 带缺口停止"
                 )
             elif name in ("look_current", "patch_timeline"):
                 if not 0 <= args["left"] < args["right"] <= total:
@@ -775,10 +1011,16 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 )
                 receipt = state["ensemble"]
             elif name == "parallel_search":
-                receipt = parallel_search(lib["windows"], args["queries"])
+                receipt = parallel_search(
+                    lib["windows"], args["queries"], state.get("cast", [])
+                )
             elif name == "search_windows":
                 receipt = window_search(
-                    lib["windows"], args["actors"], args["query"], args["offset"]
+                    lib["windows"],
+                    args["actors"],
+                    args["query"],
+                    args["offset"],
+                    bindings=state.get("cast", []),
                 )
             elif name == "reopen_library":
                 hits = retrieve(
@@ -797,6 +1039,9 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 receipt = {
                     **hits,
                     "scenes": {k: scene_fields(lib["scenes"][k]) for k in ids},
+                    "nominated_uses": {
+                        k: nominations[k]["use"] for k in ids if k in nominations
+                    },
                 }
             elif name == "browse_scene":
                 receipt = {
@@ -808,6 +1053,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 added = load_assets(args["ids"])
                 for k, v in added.items():
                     v.update(
+                        people=lib["windows"][k]["people"],
                         source_sha=lib["windows"][k]["source_sha"],
                         origin_seconds=lib["windows"][k]["start"],
                     )
@@ -961,6 +1207,10 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                         )
                     )
                 recast = state.get("cast") != receipt["applied_cast"]
+                if state.get("cast") and recast:
+                    state["reviews"] = [
+                        v for v in state["reviews"] if v["version"] != state["version"]
+                    ]
                 state["cast"] = receipt["applied_cast"]
                 if check_ensemble and (changed or recast or not state.get("ensemble")):
                     from ensemble_review import review_cast
@@ -1016,6 +1266,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                             request,
                             tag,
                             story,
+                            state.get("cast", []),
                         )
                         state["reviews"].append(result)
                         replies[job["id"]] = result
@@ -1034,6 +1285,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                     "status": state["status"],
                     "version": version,
                     "pending": pending,
+                    "pending_scenes": story_gaps,
                 }
         except BudgetExceeded as err:
             state.update(status="budget", gap=str(err))
@@ -1060,7 +1312,14 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
         )
         if name in ("submit_timeline", "patch_timeline") and "error" not in receipt:
             state.pop("pending_draft", None)
-        state["history"] = call_receipts(message, receipt)
+        summary = receipt
+        if name == "reopen_library" and "scenes" in receipt:
+            summary = {k: v for k, v in receipt.items() if k != "scenes"}
+            summary["detail"] = {
+                "recall_action": step,
+                "browse_scene": list(receipt["scenes"]),
+            }
+        state["history"] = call_receipts(message, summary)
         save(stored, state)
         if state["status"] != "running":
             break

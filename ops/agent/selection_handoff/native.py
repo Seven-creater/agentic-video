@@ -4,7 +4,7 @@ import argparse
 from task_context import experience_packet, decision_experience
 from action_io import fn, native_action, compact, run_lock
 from omni_story.agent.tool_contract import call_receipts
-from handoff import check_list
+from handoff import gap_scope, check_list
 from run import root, gateway, read, save, brief, catalog
 
 
@@ -15,9 +15,9 @@ def one(film, group):
 
 def select(film, group):
     folder = root / film / group
-    from cast_continuity import main_groups, shared_roles
+    from cast_continuity import casting_groups
 
-    if shared_roles(main_groups(brief(film))):
+    if group != "A" and any(casting_groups(brief(film)).values()):
         from visual_cast import choose
 
         gateway.set_budget("ensemble-", 26, 200000)
@@ -109,7 +109,7 @@ def select(film, group):
             save(folder / "native-windows.json", result)
             return result
         old_ids = [v["id"] for v in (draft or {}).get("picks", [])]
-        draft = {**args, "confirmed": False}
+        draft = {**args, "gap_scope": gap_scope(args, brief(film)["scenes"]), "confirmed": False}
         save(folder / "native-draft.json", draft)
         receipt = {
             "executed": True,

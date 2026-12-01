@@ -155,6 +155,14 @@ class Gateway:
         if os.environ.get("MONTAGE_BATCH_DB"):
             self.batch_budget = RequestBudget(Path(os.environ["MONTAGE_BATCH_DB"]), "all",
                 int(os.environ["MONTAGE_BATCH_CALLS"]), int(os.environ["MONTAGE_BATCH_TOKENS"]))
+        self.case_budget = None
+        if os.environ.get("MONTAGE_CASE_DB"):
+            self.case_budget = RequestBudget(
+                Path(os.environ["MONTAGE_CASE_DB"]),
+                "case",
+                int(os.environ["MONTAGE_CASE_CALLS"]),
+                int(os.environ["MONTAGE_CASE_TOKENS"]),
+            )
         self.root = root
         self.judge_budget = self.batch_budget
         if os.environ.get("MONTAGE_JUDGE_BATCH_DB"):
@@ -169,7 +177,7 @@ class Gateway:
         self.slots = threading.Semaphore(3)
 
     def set_budget(self, prefix, calls, tokens):
-        from request_budget import RequestBudget
+        from request_budget import RATE_LIMITED, RequestBudget, response_status
 
         self.root.mkdir(exist_ok=True, parents=True)
         budget = RequestBudget(self.root / "budget.sqlite", prefix, calls, tokens)
@@ -186,12 +194,19 @@ class Gateway:
             if not request.exists():
                 continue
             req = json.loads(request.read_text())
-            usage = (
-                json.loads(reply.read_text())["response"]
-                .get("usage", {})
-                .get("total_tokens")
-            )
-            budget.restore(req["key"], usage, tokens)
+            response = json.loads(reply.read_text())["response"]
+            usage = (response.get("usage") or {}).get("total_tokens")
+            status = response_status(response)
+            budget.restore(req["key"], usage, tokens, status)
+            if status == RATE_LIMITED:
+                upstream = (
+                    (self.case_budget, self.batch_budget)
+                    if req["engine"] == "glm"
+                    else (self.judge_budget,)
+                )
+                for account in (budget, *upstream):
+                    if account:
+                        account.settle(req["key"], usage, status)
 
     def call(self, key, engine, prompt, media=(), tools=(), limit=1500, history=()):
         from contextlib import ExitStack
@@ -271,7 +286,16 @@ class Gateway:
             else:
                 save(request, req)
             if not result.exists():
-                if budget or batch_budget:
+                accounts = [
+                    b
+                    for b in (
+                        budget,
+                        self.case_budget if engine == "glm" else None,
+                        batch_budget,
+                    )
+                    if b
+                ]
+                if accounts:
                     # Text byte bound and a conservative media allowance; unresolved attempts keep the reservation.
                     from media_tools import inspect
 
@@ -300,14 +324,14 @@ class Gateway:
 
                     unsent = folder / ("not-sent" + suffix + ".json")
                     try:
-                        if budget:
-                            budget.reserve(req["key"], estimate)
-                        if batch_budget:
+                        reserved = []
+                        for account in accounts:
                             try:
-                                batch_budget.reserve(req["key"], estimate)
+                                account.reserve(req["key"], estimate)
+                                reserved.append(account)
                             except BudgetExceeded:
-                                if budget:
-                                    budget.cancel_unsent(req["key"])
+                                for previous in reserved:
+                                    previous.cancel_unsent(req["key"])
                                 raise
                     except BudgetExceeded as error:
                         save(
@@ -355,15 +379,21 @@ class Gateway:
                     transport = folder / ("transport" + suffix + ".json")
                     if transport.exists():
                         save(transport, {"wire_key":req["key"], "attempt":transport_attempt, "status":"same_key_recovered"})
+            from request_budget import response_status
+
             response = read(result)["response"]
-            for account in (budget, batch_budget):
+            for account in (
+                budget,
+                self.case_budget if engine == "glm" else None,
+                batch_budget,
+            ):
                 if not account:
                     continue
-                usage = response.get("usage", {}).get("total_tokens")
+                usage = (response.get("usage") or {}).get("total_tokens")
                 account.settle(
                     req["key"],
                     usage,
-                    "received" if usage is not None else "unknown_usage",
+                    response_status(response),
                 )
             if response.get("choices"):
                 expected = {"glm": "glm-5.3-flash", "qwen": "qwen3.8-omni-flash"}[

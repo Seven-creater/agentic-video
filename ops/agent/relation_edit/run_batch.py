@@ -60,7 +60,13 @@ def run(manifest, batch, films, limits, evaluate, experience):
         environment = dict(os.environ)
         environment.pop("EDIT_EXPERIENCE", None)
         results = []
-        for film in films:
+        for index, film in enumerate(films):
+            # Equal per-case ceilings preserve both aggregate limits, including remainders.
+            for name, limit in zip(
+                ("MONTAGE_CASE_CALLS", "MONTAGE_CASE_TOKENS"), limits[:2]
+            ):
+                share, remainder = divmod(limit, len(films))
+                environment[name] = str(share + int(index < remainder))
             folder = batch / film
             folder.mkdir(exist_ok=True)
             with (folder / "dispatch.log").open("a") as log:
@@ -84,6 +90,7 @@ def run(manifest, batch, films, limits, evaluate, experience):
                 "evaluation": record["evaluation"],
                 "cohort": rows[film].get("cohort", "unclassified"),
                 "status": record["outcome"].get("status", "unfinished"),
+                "quality_status": record["outcome"].get("quality_status", "unverified"),
                 "autonomous_finish": record["outcome"].get("autonomous_finish"),
             }
             if child.returncode:

@@ -80,6 +80,7 @@ def compare_case(root, packet):
         if log["outcome"]["status"] in ("model", "not_applicable")
         else log["outcome"]["status"]
     )
+    status = log["outcome"].get("quality_status", status)
     if "policy" not in manifest:
         raise ValueError("historical run lacks frozen production policy")
     if log["explicit_rechecks"] or status not in ("complete", "incomplete"):
