@@ -227,7 +227,8 @@ def test_release_uses_heldout_pairs_and_preserves_negative(tmp_path, monkeypatch
     save(base, a)
     save(trial, b)
 
-    def case(root, packet):
+    def case(root, packet, required_ref=None):
+        assert required_ref == ("skill@4" if packet == trial else None)
         ref, arm = root.split("-")
         return (
             {"reference": ref, "experience": sha(packet), "policy": "fixed"},
@@ -246,8 +247,8 @@ def test_release_uses_heldout_pairs_and_preserves_negative(tmp_path, monkeypatch
     with pytest.raises(ValueError):
         qualify(a, b, base, trial, [("donor-base", "donor-up")])
 
-    def failed(root, packet):
-        manifest, _, _, _ = case(root, packet)
+    def failed(root, packet, required_ref=None):
+        manifest, _, _, _ = case(root, packet, required_ref)
         return manifest, {"story": "fail"}, 100 if packet == base else 99, "incomplete"
 
     monkeypatch.setattr(release, "compare_case", failed)

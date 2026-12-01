@@ -5,7 +5,7 @@ import json
 import os
 import shutil
 from pathlib import Path
-from action_io import compact, fn, search_gap_fields, native_action, UnresolvedDraft, run_lock
+from action_io import compact, fn, search_gap_fields, interrupted_action, native_action, UnresolvedDraft, run_lock
 from dialogue_loop import board, indexed_frames
 from assets import load_assets, source_note, sample_pages
 from handoff import retrieve, scene_fields
@@ -112,20 +112,20 @@ def cut_evidence(cuts, notes):
 
 def expected_speakers(cues, reference):
     modes = {s["id"]: s.get("mode", "unknown") for s in reference.get("scenes", [])}
-    return {
-        i: sorted(
-            {
-                t["speaker"]
-                for t in reference.get("turns", [])
-                if t.get("mode", modes.get(t["scene"]))
-                not in ("narration", "visual", "unknown")
-                and t.get("speaker") not in (None, "?")
-                and round(t["a"] * 30) < b
-                and a < round(t["b"] * 30)
-            }
-        )
-        for i, (a, b) in enumerate(cues, 1)
-    }
+    spans = {}
+    for n, (a, b) in enumerate(cues, 1):
+        spans[n] = []
+        for t in reference.get("turns", []):
+            if t.get("mode", modes.get(t.get("scene"))) in (
+                "narration",
+                "visual",
+                "unknown",
+            ) or t.get("speaker") in (None, "?"):
+                continue
+            lo, hi = max(a, round(t["a"] * 30)), min(b, round(t["b"] * 30))
+            if lo < hi:
+                spans[n].append({"role": t["speaker"], "out": [lo, hi]})
+    return spans
 
 
 def pending_scenes(story, reviews, version):
@@ -152,10 +152,10 @@ def pending_scenes(story, reviews, version):
                     spans.append((a, b))
         end = round(scene.get("a", 0) * 30)
         for lo, hi in sorted(spans):
-            if lo > end + 1:
+            if lo > end:
                 break
             end = max(end, hi)
-        if not spans or end < round(scene.get("b", 0) * 30) - 1:
+        if not spans or end < round(scene.get("b", 0) * 30):
             pending.append(scene["id"])
     return pending
 
@@ -222,6 +222,7 @@ def read_window(
     story=None,
     cast=(),
     prior=None,
+    ownership=None,
 ):
     film = folder / f"v{version}.mp4"
     clip = folder / (tag + ".mp4")
@@ -256,7 +257,7 @@ def read_window(
         "只看本段实际成片。按编号说明可辨识的说者或未知、同伴和画面依据。允许反应镜。"
         "报告显著动作是否从头重复，以及观众实际能看懂的事件或人物关系。参考里某个具体道具、动作或情绪没有复现，仍可能借当前镜头和原声讲清。同一角色、叙事转折与发言归属才是重点。本段首帧为0，30帧每秒。依据请在下表对应句子的片段内帧范围中选，左右端分别含和不含。"
         '输出 {"lines":[{"n":句号,"who":"外观或未知","evidence":"具体所见","out":[起,止]}],"issues":"问题及位置或无"}。'
-        + "每句另填 role=实际可归属的话音角色ID或?，use=speaker/reaction/voiceover/unknown；反应镜仅在上下文清楚时写可归属的发言人。"
+        + "同句多人轮流说话请按不重叠区间分行，同一句号可出现多次。每行另填 role=实际可归属的话音角色ID或?，use=speaker/reaction/voiceover/unknown；反应镜仅在上下文清楚时写可归属的发言人。"
         "另给 scene_findings，只为本段表中各场次填一项 {id,status:supported/gap/unknown,frame:局部整数帧或半开帧范围,seen:谁做了什么或具体缺口}。明确缺失或未知可填 null。"
         "看所采用的演员，原人物造型、场地和道具可以替换。只有足以看懂本场主要关系及行动才填supported，主要关系或行动看不懂、换演员或明显动作重播都要定位；允许不同道具、地点和动作表达同一段叙事。"
         + compact(
@@ -273,19 +274,46 @@ def read_window(
                 "fps": 30,
                 "silent": silent,
                 "clip_local_lines": local_cues,
+                "句内发言段_角色请自行辨认": {
+                    i: [
+                        [max(left, v["out"][0]) - left, min(right, v["out"][1]) - left]
+                        for v in spans
+                        if v["out"][0] < right and left < v["out"][1]
+                    ]
+                    for i, spans in (ownership or {}).items()
+                    if i in relevant and len(spans) > 1
+                },
             }
         )
     )
 
+    if not relevant and scene_ranges:
+        msg = (
+            "只复看附件成片里表中场次的叙事。看原声和镜头组合能否表达人和事件。"
+            "从本段0帧开始，每秒30帧，给实际所见的局部整数帧或半开范围。"
+            '只返回 {"scene_findings":[{"id":"表内场号","status":"supported/gap/unknown",'
+            '"frame":[起帧,止帧],"seen":"具体观察"}]}。无法定位时 gap/unknown 可填 null。'
+            + compact(
+                {
+                    "场次目标": (story or {}).get("scenes", []),
+                    "局部允许帧": scene_ranges,
+                    "采用的外观": {v["role"]: v["actor"] for v in cast},
+                }
+            )
+        )
     # Validate each requested item independently. A retry on this same window may
     # supplement omissions, but cannot reuse evidence from another version or mode.
     prior = prior or {}
-    saved_lines = {r["n"]: r for r in prior.get("lines", [])}
+    saved_lines = {}
+    for row in prior.get("lines", []):
+        bounds = row.get("clip_out") or [frame-left for frame in row.get("out", [])]
+        if len(bounds) == 2:
+            saved_lines[(row["n"], *bounds)] = row
     saved_scenes = {r["id"]: r for r in prior.get("scene_findings", [])}
     if prior:
         msg += " 仅补上次缺少的项：" + compact(
             {
-                "lines": sorted(relevant.keys() - saved_lines.keys()),
+                "lines": local_cues, "已收局部区间": list(saved_lines),
                 "scene_findings": sorted(scene_ranges.keys() - saved_scenes.keys()),
             }
         )
@@ -302,35 +330,73 @@ def read_window(
             else []
         )
         for n, (a, b) in local_cues.items():
-            if n in accepted:
-                continue
             rows = [r for r in raw_lines if type(r.get("n")) is int and r["n"] == n]
-            row = rows[0] if len(rows) == 1 else {}
-            out = row.get("out")
-            if (
-                not isinstance(out, list)
-                or len(out) != 2
-                or any(type(v) is not int for v in out)
-                or not a <= out[0] < out[1] <= b
-                or not all(
-                    isinstance(row.get(k), str) and row[k].strip()
-                    for k in ("who", "evidence")
-                )
-                or (
-                    cast
-                    and (
-                        not isinstance(row.get("role"), str)
-                        or row["role"] not in {v["role"] for v in cast} | {"?"}
-                        or row.get("use")
-                        not in ("speaker", "reaction", "voiceover", "unknown")
+            for row in rows:
+                out = row.get("out")
+                if (
+                    not isinstance(out, list)
+                    or len(out) != 2
+                    or any(type(v) is not int for v in out)
+                    or not a <= out[0] < out[1] <= b
+                    or not all(
+                        isinstance(row.get(k), str) and row[k].strip()
+                        for k in ("who", "evidence")
                     )
-                )
-            ):
-                errors.append(f"句{n}缺唯一有效观察，片段内范围应在 [{a},{b})")
-            else:
-                accepted[n] = {**row, "clip_out": out, "out": [left + v for v in out]}
+                    or (
+                        cast
+                        and (
+                            not isinstance(row.get("role"), str)
+                            or row["role"] not in {v["role"] for v in cast} | {"?"}
+                            or row.get("use")
+                            not in ("speaker", "reaction", "voiceover", "unknown")
+                        )
+                    )
+                ):
+                    errors.append(f"句{n}的证据无效，需在 [{a},{b}) 内")
+                    continue
+                key = (n, *out)
+                if key in accepted and any(
+                    accepted[key].get(k) != row.get(k) for k in ("role", "who", "use")
+                ):
+                    accepted[key] = {
+                        **accepted[key],
+                        "role": "?",
+                        "who": "未知",
+                        "use": "unknown",
+                    }
+                    errors.append(f"句{n}同一区间观察冲突")
+                    continue
+                overlaps = [
+                    other
+                    for other in accepted
+                    if other[0] == n
+                    and other != key
+                    and other[1] < out[1]
+                    and out[0] < other[2]
+                ]
+                if overlaps:
+                    for other in overlaps:
+                        if any(
+                            accepted[other].get(k) != row.get(k)
+                            for k in ("role", "who", "use")
+                        ):
+                            accepted[other] = {
+                                **accepted[other],
+                                "role": "?",
+                                "who": "未知",
+                                "use": "unknown",
+                            }
+                    errors.append(f"句{n}观察区间重叠")
+                    continue
+                accepted[key] = {**row, "clip_out": out, "out": [left + v for v in out]}
+            if sum(hi - lo for num, lo, hi in accepted if num == n) < b - a:
+                errors.append(f"句{n}仍有未观察区间 [{a},{b})")
         raw = obj.get("scene_findings", [])
-        raw = [v for v in raw if isinstance(v, dict) and isinstance(v.get("id"), str)] if isinstance(raw, list) else []
+        raw = (
+            [v for v in raw if isinstance(v, dict) and isinstance(v.get("id"), str)]
+            if isinstance(raw, list)
+            else []
+        )
         for key, bounds in scene_ranges.items():
             if key in scenes:
                 continue
@@ -338,9 +404,7 @@ def read_window(
                 scenes[key] = scoped_findings(raw, {key: bounds}, left)[0]
             except ValueError as exc:
                 errors.append(str(exc))
-        if errors and len(accepted) + len(scenes) == len(saved_lines) + len(
-            saved_scenes
-        ):
+        if errors and accepted == saved_lines and scenes == saved_scenes:
             raise ValueError("；".join(errors))
         return {
             "issues": obj.get("issues"),
@@ -394,44 +458,43 @@ def read_window(
 def remaining(cues, reviews, version, expected=None):
     pending = []
     for i, (a, b) in enumerate(cues, 1):
-        if expected is not None and not expected.get(i):
+        entries = (
+            None if expected is None else expected.get(i, expected.get(str(i), []))
+        )
+        if entries == []:
             continue
-        spans = []
+        # Old checkpoints stored a list of roles with no timing. Only a single
+        # legacy role uniquely identifies a speaker on any given frame.
+        roles = [set() for _ in range(b - a)]
+        if entries is not None:
+            for row in entries:
+                lo, hi = row["out"] if isinstance(row, dict) else (a, b)
+                role = row["role"] if isinstance(row, dict) else row
+                for f in range(max(a, lo), min(b, hi)):
+                    roles[f - a].add(role)
+        covered = [False] * (b-a)
         for rec in reviews:
             if rec["version"] != version or rec["silent"]:
                 continue
-            for line in rec["observed"]["lines"]:
-                if (
-                    line["n"] != i
-                    or (
-                        expected is not None
-                        and (
-                            line.get("role") not in expected[i]
-                            or line.get("use") not in ("speaker", "reaction")
-                            or (
-                                line.get("use") == "speaker"
-                                and line["who"] in ("画外音", "无画内发言者", "旁白")
-                            )
-                        )
-                    )
-                    or not identified(line["who"])
-                    or not identified(line["evidence"])
-                ):
+            for line in rec["observed"].get("lines", []):
+                if line["n"] != i or not line.get("out"):
                     continue
-                evidence = line.get("out")
-                if isinstance(evidence, list) and len(evidence) == 2:
-                    spans.append(
-                        (
-                            max(a, rec["out"][0], evidence[0]),
-                            min(b, rec["out"][1], evidence[1]),
+                valid = identified(line["who"]) and identified(line["evidence"])
+                if expected is not None:
+                    valid = (
+                        valid
+                        and line.get("use") in ("speaker", "reaction")
+                        and not (
+                            line.get("use") == "speaker"
+                            and line["who"] in ("画外音", "无画内发言者", "旁白")
                         )
                     )
-        end = a
-        for lo, hi in sorted(spans):
-            if lo > end:
-                break
-            end = max(end, hi)
-        if end < b:
+                lo, hi = line["out"]
+                for f in range(max(a, rec["out"][0], lo), min(b, rec["out"][1], hi)):
+                    covered[f - a] = valid and (
+                        entries is None or roles[f - a] == {line.get("role")}
+                    )
+        if any(not ok for ok, wanted in zip(covered, roles) if entries is None or wanted):
             pending.append(i)
     return pending
 
@@ -503,6 +566,85 @@ def preserved_reviews(reviews, version, film_sha, changed, cues, total):
                 }
             )
     return carried
+
+
+def acquire_windows(state, ids, catalog, progress, observe):
+    """Commit each paid observation before moving on, preserving the outer tool call on restart."""
+    pool, notes = state["pool"], state["notes"]
+    checkpoint = read(progress) if progress.is_file() else {}
+    items = {}
+    for key in ids:
+        if key in pool:
+            items[key] = {"executed": True, "status": "already_available"}
+            continue
+        if key not in checkpoint:
+            try:
+                asset = load_assets([key])[key]
+                entry = catalog[key]
+                asset.update(
+                    people=entry["people"],
+                    source_sha=entry["source_sha"],
+                    origin_seconds=entry["start"],
+                )
+                note = observe(key)
+            except (ValueError, KeyError, OSError, BudgetExceeded) as exc:
+                items[key] = {"executed": False, "error": str(exc)}
+                if isinstance(exc, BudgetExceeded):
+                    state.update(status="budget", gap=str(exc))
+                    break
+                continue
+            checkpoint[key] = {"asset": asset, "note": note}
+            save(progress, checkpoint)
+        pool[key], notes[key] = checkpoint[key]["asset"], checkpoint[key]["note"]
+        items[key] = {"executed": True, "status": "added"}
+    for key in ids:
+        items.setdefault(key, {"executed": False, "status": "not_attempted"})
+    available = [key for key in ids if key in pool]
+    unavailable = [key for key in ids if key not in pool]
+    return {
+        "executed": bool(available),
+        "status": ("ok" if not unavailable else "partial" if available else "failed"),
+        "items": items,
+        "available": available,
+        "unavailable": unavailable,
+        "retry_args_if_needed": {"ids": unavailable} if unavailable else None,
+        "added": [key for key in available if items[key]["status"] == "added"],
+        "notes": {key: notes.get(key) for key in available},
+    }
+
+
+def fold_context(basis):
+    """Keep current decisions in the prompt. Page historical supporting detail by section."""
+    details = {}
+    task = dict(basis["任务"])
+    view = {**basis, "任务": task}
+    for field in (
+        "可回看的提名及叙事用途",
+        "reference_scene_details",
+        "selected_cast_evidence",
+        "source_windows_already_inspected",
+    ):
+        if task.get(field):
+            details[field] = task.pop(field)
+    reference = dict(task.get("reference", {}))
+    if reference.get("review_receipts"):
+        details["参考复看"] = reference.pop("review_receipts")
+    task["reference"] = reference
+    for field in ("各刀实际覆盖的动作", "重用源帧供判断"):
+        rows = view.get(field, [])
+        if rows:
+            details[field] = rows
+            if field == "各刀实际覆盖的动作":
+                # The timeline and source evidence are both retained. One sentence of
+                # nominated intent repeated on every reuse is already in the source pool.
+                view[field] = [
+                    {k: v for k, v in row.items() if k != "proposed_use"}
+                    for row in rows
+                ]
+            else:
+                view[field] = {"count": len(rows), "examples": rows[:3]}
+    view["可查完整证据"] = {k: len(v) for k, v in details.items()}
+    return view, details
 
 
 def freeze_state(folder, state, cues):
@@ -692,11 +834,15 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             raise ValueError("续跑前需留有额外预算")
         index = len(state["events"])
         (folder / "frozen.json").replace(folder / f"budget-freeze-{index}.json")
-        state["events"].append({"tool": "resume_budget", "result": budget})
-        state.update(status="running", history=[])
+        state.setdefault("budget_resumes", []).append({"step": index, "budget": budget})
+        state.update(status="running")
         state.pop("gap", None)
         save(stored, state)
     if state["status"] != "running":
+        if state["version"] >= 0:
+            from run_case import verify_frozen_media
+
+            verify_frozen_media(read(folder / "frozen.json"), folder, contract["audio"], total)
         return state
     shutil.copyfile(audio, inputs / "line.m4a")
     pool = state["pool"]
@@ -862,12 +1008,21 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             schemas.append(
                 fn(
                     "add_windows",
-                    "实看并加入1至4个不同源窗。",
-                    {"ids": {**A, "uniqueItems": True, "minItems": 1, "maxItems": 4}},
+                    "实看并加入1至4个不同源窗。ids 填窗号（例 s001:2）。只有场号先用 browse_scene。现有画面足够可直接剪。",
+                    {
+                        "ids": {**A, "uniqueItems": True, "minItems": 1, "maxItems": 4},
+                        **search_gap_fields(),
+                    },
+                    optional=tuple(search_gap_fields()),
                 )
             )
             schemas.append(
-                fn("browse_scene", "查看全库已知场次的所有源窗。", {"scene": S})
+                fn(
+                    "browse_scene",
+                    "用场号查窗号（例 s001）。已有可剪画面时可直接剪。",
+                    {"scene": S, **search_gap_fields()},
+                    optional=tuple(search_gap_fields()),
+                )
             )
         if version >= 0:
             schemas.extend(
@@ -880,7 +1035,9 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                             "left": I,
                             "right": I,
                             "silent": {"type": "boolean"},
+                            "refresh": {"type":"boolean", "description":"已有复看矛盾时重新观察同区间；默认复用上次记录"},
                         },
+                        optional=("refresh",),
                     ),
                     fn(
                         "patch_timeline",
@@ -975,11 +1132,19 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             "素材足够性决策": "按当前叙事段判断。场景和人物够用就先用现有画面剪。先考虑重排、不同入点、说者近景复用和原配音；情绪或动作不完全一致不用补搜。补搜要说明哪段关系在当前池仍表达不了。人物是否延续或更换以参考为准。",
             "经验": decision_experience(experience, schemas),
             "逐句复看": [
-                {v["n"]: v["who"] for v in review["observed"]["lines"]}
+                [
+                    {
+                        "n": v["n"],
+                        "out": v.get("out"),
+                        "who": v["who"],
+                        "role": v.get("role"),
+                        "use": v.get("use"),
+                    }
+                    for v in review["observed"]["lines"]
+                ]
                 for review in state["reviews"]
                 if review["version"] == version
             ][-5:],
-
             "缺口搜索口径": "同款物件搜不到时，核对先前提名里有没有同一演员的替代动作。命中文字目录不等于看过或穷尽可剪方案。",
             "停止依据": "区间检出和跨场判断可能漏检；结合已看成片、实际缺口和成本，自主决定是否提交。",
             "本轮预算": gw.budgets[prefix + "-" + label + "-"].snapshot(),
@@ -987,6 +1152,26 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             "成本说明": "每次决策至少1次模型请求，看片通常再用1次；试剪最多3次新看片。已有素材可以直接首剪，保留带声复看与停止的额度。",
             "重用源帧供判断": source_overlaps(oldcuts, pool),
         }
+        details = {}
+        fold_on = os.environ.get("EDIT_CONTEXT_FOLD", "0") == "1"
+        if fold_on:
+            if version >= 0 and (
+                state.get("fold_requested") or len(compact(basis)) >= 8500
+            ):
+                basis, details = fold_context(basis)
+            if details:
+                schemas.append(
+                    fn(
+                        "read_context",
+                        "按项回查当前版被折叠的完整证据，每页四项。",
+                        {
+                            "section": {"type": "string", "enum": list(details)},
+                            "offset": I,
+                        },
+                    )
+                )
+            else:
+                schemas.append(fn("compact_context", "为后续决策折叠可回查的旧证据。", {}))
         msg = (
             "你是唯一剪辑师，固定原音。对白优先让观众认出说者和回应，画外叙述或纯画面用镜头表达事件，保留参考的表达方式。按当前状态自行选择搜、试、剪、看或停，台词情绪可以由配音完成。"
             + compact(basis)
@@ -1031,7 +1216,12 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 not 1 <= len(set(args["ids"])) == len(args["ids"]) <= 4
                 or any(k not in lib["windows"] for k in args["ids"])
             ):
-                raise ValueError("需1到4个已知不同窗口")
+                scenes = [k for k in args["ids"] if k in lib["scenes"]]
+                if scenes:
+                    raise ValueError(
+                        f"{scenes} 是场号。先用 browse_scene(scene=场号) 获取窗号，再按需 add_windows。"
+                    )
+                raise ValueError("ids 需要1到4个不同的目录窗口ID，可从 browse_scene 或 search_windows 回执取得")
             elif name == "browse_scene" and args["scene"] not in lib["scenes"]:
                 raise ValueError("场号无效")
             elif name == "reopen_library" and set(args["scenes"]) - set(lib["scenes"]):
@@ -1046,6 +1236,23 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                     continue
                 if not isinstance(params, dict):
                     continue
+                if call["function"]["name"] == "add_windows" and isinstance(
+                    params.get("ids"), list
+                ):
+                    scenes = [
+                        k
+                        for k in params["ids"]
+                        if isinstance(k, str) and k in lib["scenes"]
+                    ]
+                    if scenes:
+                        return {
+                            "state": "scene_ids_in_window_field",
+                            "editable_now": list(pool),
+                            "lookups": [
+                                {"tool": "browse_scene", "args": {"scene": k}}
+                                for k in scenes
+                            ],
+                        }
                 for field in ("cast", "anchors", "cuts", "segments", "changes"):
                     rows = params.get(field)
                     for row in rows if isinstance(rows, list) else ():
@@ -1064,6 +1271,10 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 }
 
         tag = f"{prefix}-{label}-step{step}"
+        interrupted = interrupted_action(r, tag)
+        if interrupted:
+            state["pending_draft"] = interrupted["pending"]
+            state["history"] = interrupted["history"]
         try:
             name, args, message = native_action(
                 gw,
@@ -1074,6 +1285,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 pages,
                 history=state["history"],
                 pending=state.get("pending_draft"),
+                start_attempt=interrupted["attempt"] if interrupted else 0,
                 batch_inspections=True,
                 batch_searches=True,
                 batch_reviews=True,
@@ -1083,6 +1295,9 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 grow_truncated_output=True,
             )
         except BudgetExceeded as err:
+            rejected = interrupted_action(r, tag)
+            if rejected:
+                state.update(pending_draft=rejected["pending"], history=rejected["history"])
             state.update(status="budget", gap=str(err))
             break
         except UnresolvedDraft as err:
@@ -1093,8 +1308,23 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
             continue
         receipt = {}
         try:
-            if name == "recall_action":
-                receipt = state["events"][args["step"]]["result"]
+            if name == "compact_context":
+                state["fold_requested"] = True
+                receipt = {"executed": True, "effective_from_version": max(0, version)}
+            elif name == "read_context":
+                data = details[args["section"]]
+                rows = list(data.items()) if isinstance(data, dict) else data
+                start = args["offset"]
+                receipt = {
+                    "section": args["section"],
+                    "version": version,
+                    "total": len(rows),
+                    "offset": start,
+                    "items": rows[start : start + 4],
+                }
+            elif name == "recall_action":
+                event = state["events"][args["step"]]
+                receipt = {"step": args["step"], "tool": event["tool"], "result": event["result"]}
             elif name == "review_ensemble":
                 from ensemble_review import review_cast
 
@@ -1163,21 +1393,10 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                     else browse(args)
                 )
             elif name == "add_windows":
-                added = load_assets(args["ids"])
-                for k, v in added.items():
-                    v.update(
-                        people=lib["windows"][k]["people"],
-                        source_sha=lib["windows"][k]["source_sha"],
-                        origin_seconds=lib["windows"][k]["start"],
-                    )
-                    state["notes"][k] = source_note(
-                        k, lambda key, *a, **kw: request(f"{step}-{key}", *a, **kw)
-                    )
-                    pool[k] = v
-                receipt = {
-                    "available": list(added),
-                    "notes": {k: state["notes"][k] for k in added},
-                }
+                receipt = acquire_windows(
+                    state, args["ids"], lib["windows"], folder / f"add-windows-{step}.json",
+                    lambda k: source_note(k, lambda key, *a, **kw: request(f"{step}-{key}", *a, **kw)),
+                )
             elif name == "recast_or_recut_trial":
 
                 def see(i, q, p):
@@ -1375,16 +1594,22 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                         replies[job["id"]] = {"executed": False, "error": job["error"]}
                         continue
                     q = job["args"]
-                    cached = next(
-                        (
-                            v
-                            for v in reversed(state["reviews"])
-                            if v["version"] == version
-                            and v["out"] == [q["left"], q["right"]]
-                            and v["silent"] == q["silent"]
-                        ),
-                        None,
-                    )
+                    cached = None
+                    for prior_review in reversed(state["reviews"]):
+                        a, b = prior_review["out"]
+                        if (
+                            prior_review["version"] == version
+                            and prior_review["silent"] == q["silent"]
+                            and a < q["right"]
+                            and q["left"] < b
+                        ):
+                            # A newer overlapping view may contradict the requested older view.
+                            if not q.get("refresh") and [a, b] == [
+                                q["left"],
+                                q["right"],
+                            ]:
+                                cached = prior_review
+                            break
                     if cached and not cached["observed"].get("partial"):
                         replies[job["id"]] = {**cached, "cached": True}
                         continue
@@ -1403,6 +1628,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                             story,
                             state.get("cast", []),
                             cached["observed"] if cached else None,
+                            ownership=state["expected_speakers"],
                         )
                         state["reviews"].append(result)
                         replies[job["id"]] = result
@@ -1445,7 +1671,7 @@ def run_edit(label, resume_rejected=False, recheck_cast=False, resume_budget=Fal
                 "individual_results", {"one": receipt}
             ).values():
                 if "windows" in search_result:
-                    candidate_access(search_result, pool, "add_windows")
+                    candidate_access(search_result, pool, "add_windows", state["notes"])
         if experience:
             receipt["shown_experience"] = shown_refs(basis["经验"])
             cited = list(args.get("experience_refs", []))

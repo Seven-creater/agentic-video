@@ -1,5 +1,6 @@
 """Idempotent bridge to configured production and blinded readout models."""
 
+from contextlib import contextmanager
 import fcntl
 import base64
 import hashlib
@@ -25,6 +26,24 @@ def decision_messages(current, history):
     ]
 
 
+@contextmanager
+def provider_slot(folder, count):
+    """Limit simultaneous dispatches across processes sharing this provider bridge."""
+    if count < 1:
+        raise ValueError("provider concurrency must be positive")
+    folder.mkdir(parents=True, exist_ok=True)
+    while True:
+        for index in range(count):
+            with (folder / str(index)).open("a") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                yield
+                return
+        time.sleep(0.1)
+
+
 def worker():
     from omni_story.agent.recorded_edit import Decisions
     from omni_story.library.question_first import http_post
@@ -33,6 +52,8 @@ def worker():
 
     req = json.load(sys.stdin)
     key = req["key"]
+    if req.get("engine") not in ("glm", "qwen"):
+        raise ValueError("unsupported engine")
     if not re.fullmatch("[a-zA-Z0-9_-]+", key):
         raise ValueError("invalid request id")
     root = Path(__file__).resolve().parent
@@ -56,84 +77,101 @@ def worker():
                     "provider_unknown: no response; reconcile before retrying"
                 )
         else:
-            start = time.monotonic()
-            files = [root / "media" / m for m in req["media"]]
-            for f in files:
-                assert hashlib.sha256(f.read_bytes()).hexdigest() == f.stem
-            if req["engine"] == "glm":
-                client = Decisions(folder, cfg)
-                content = []
-                for f in files:
-                    kind = "video" if f.suffix == ".mp4" else "image"
-                    mime = "video/mp4" if kind == "video" else "image/jpeg"
-                    url = (
-                        "data:"
-                        + mime
-                        + ";base64,"
-                        + base64.b64encode(f.read_bytes()).decode()
-                    )
-                    content.append({"type": kind + "_url", kind + "_url": {"url": url}})
-                content.append({"type": "text", "text": req["prompt"]})
-                payload = {
-                    "model": client.model,
-                    "messages": decision_messages(
-                        {
-                            "role": "user",
-                            "content": content if files else req["prompt"],
-                        },
-                        req.get("history", []),
-                    ),
-                    "temperature": 0.2,
-                    "max_tokens": req["max_tokens"],
-                    "thinking": {"type": "disabled"},
-                }
-                wire_roles = [m["role"] for m in payload["messages"]]
-                if req["tools"]:
-                    payload.update(tools=req["tools"], tool_choice="auto")
-                else:
-                    payload["response_format"] = {"type": "json_object"}
-                with sent.open("x") as f:
-                    f.write(signature)
-                try:
-                    answer = http_post(
-                        client.url,
-                        {
-                            "Authorization": "Bearer " + client.key,
-                            "Content-Type": "application/json",
-                        },
-                        payload,
-                    )
-                except HTTPError as e:
-                    answer = {
-                        "error": {
-                            "code": e.code,
-                            "message": e.read().decode(errors="replace")[:700],
-                        }
-                    }
-            else:
-                assert (
-                    len(files) == 1 and files[0].suffix == ".mp4" and not req["tools"]
+            slots = (
+                Path(
+                    os.environ.get("MONTAGE_PROVIDER_SLOT_DIR", root / "provider-slots")
                 )
-                os.environ["DASHSCOPE_API_KEY"] = json.loads(
-                    cfg.with_name("credentials.json").read_text()
-                )["DASHSCOPE_API_KEY"]
-                with sent.open("x") as f:
-                    f.write(signature)
-                answer = json.loads(
-                    QwenAPI().request(
-                        req["prompt"], media=files[0], fps=8, tokens=req["max_tokens"]
-                    )["body_text"]
-                )
-            for c in answer.get("choices", []):
-                c.get("message", {}).pop("reasoning_content", None)
-            write_json(
-                reply,
-                {
-                    "response": answer,
-                    "seconds": round(time.monotonic() - start, 3),
-                    "message_roles": wire_roles if req["engine"] == "glm" else None,
-                },
+                / req["engine"]
             )
+            with provider_slot(
+                slots, int(os.environ.get("MONTAGE_PROVIDER_CONCURRENCY", 3))
+            ):
+                start = time.monotonic()
+                files = [root / "media" / m for m in req["media"]]
+                for f in files:
+                    if hashlib.sha256(f.read_bytes()).hexdigest() != f.stem:
+                        raise ValueError("uploaded media fingerprint mismatch")
+                if req["engine"] == "glm":
+                    client = Decisions(folder, cfg)
+                    content = []
+                    for f in files:
+                        kind = "video" if f.suffix == ".mp4" else "image"
+                        mime = "video/mp4" if kind == "video" else "image/jpeg"
+                        url = (
+                            "data:"
+                            + mime
+                            + ";base64,"
+                            + base64.b64encode(f.read_bytes()).decode()
+                        )
+                        content.append(
+                            {"type": kind + "_url", kind + "_url": {"url": url}}
+                        )
+                    content.append({"type": "text", "text": req["prompt"]})
+                    payload = {
+                        "model": client.model,
+                        "messages": decision_messages(
+                            {
+                                "role": "user",
+                                "content": content if files else req["prompt"],
+                            },
+                            req.get("history", []),
+                        ),
+                        "temperature": 0.2,
+                        "max_tokens": req["max_tokens"],
+                        "thinking": {"type": "disabled"},
+                    }
+                    wire_roles = [m["role"] for m in payload["messages"]]
+                    if req["tools"]:
+                        payload.update(tools=req["tools"], tool_choice="auto")
+                    else:
+                        payload["response_format"] = {"type": "json_object"}
+                    with sent.open("x") as f:
+                        f.write(signature)
+                    try:
+                        answer = http_post(
+                            client.url,
+                            {
+                                "Authorization": "Bearer " + client.key,
+                                "Content-Type": "application/json",
+                            },
+                            payload,
+                        )
+                    except HTTPError as e:
+                        answer = {
+                            "error": {
+                                "code": e.code,
+                                "message": e.read().decode(errors="replace")[:700],
+                            }
+                        }
+                else:
+                    assert (
+                        len(files) == 1
+                        and files[0].suffix == ".mp4"
+                        and not req["tools"]
+                    )
+                    os.environ["DASHSCOPE_API_KEY"] = json.loads(
+                        cfg.with_name("credentials.json").read_text()
+                    )["DASHSCOPE_API_KEY"]
+                    with sent.open("x") as f:
+                        f.write(signature)
+                    answer = json.loads(
+                        QwenAPI().request(
+                            req["prompt"],
+                            media=files[0],
+                            fps=8,
+                            tokens=req["max_tokens"],
+                        )["body_text"]
+                    )
+                for c in answer.get("choices", []):
+                    c.get("message", {}).pop("reasoning_content", None)
+                write_json(
+                    reply,
+                    {
+                        "response": answer,
+                        "seconds": round(time.monotonic() - start, 3),
+                        "message_roles": wire_roles if req["engine"] == "glm" else None,
+                    },
+                )
         print(reply.read_text())
 
 
@@ -281,6 +319,7 @@ class Gateway:
             )
             request = folder / ("request" + suffix + ".json")
             result = folder / ("response" + suffix + ".json")
+            previous_unknown = request.exists() and not (folder / ("not-sent" + suffix + ".json")).exists()
             if request.exists():
                 recorded = read(request)
                 if recorded["key"] == key + suffix:
@@ -334,14 +373,26 @@ class Gateway:
                                 account.reserve(req["key"], estimate)
                                 reserved.append(account)
                             except BudgetExceeded:
-                                for previous in reserved:
-                                    previous.cancel_unsent(req["key"])
+                                if not previous_unknown:
+                                    for previous in reserved:
+                                        previous.cancel_unsent(req["key"])
                                 raise
                     except BudgetExceeded as error:
-                        save(
-                            unsent,
-                            {"key": req["key"], "sent": False, "reason": str(error)},
-                        )
+                        if not previous_unknown:
+                            save(
+                                unsent,
+                                {
+                                    "key": req["key"],
+                                    "sent": False,
+                                    "reason": str(error),
+                                },
+                            )
+                        else:
+                            save(
+                                folder / ("recovery-blocked" + suffix + ".json"),
+                                {"key": req["key"], "sent": None, "reason": str(error)},
+                            )
+
                         raise
                     unsent.unlink(missing_ok=True)
                 with self.slots:
@@ -353,7 +404,13 @@ class Gateway:
                     interpreter = os.environ.get(
                         "MONTAGE_REMOTE_PYTHON", "../../.venv/bin/python"
                     )
-                    command = f"cd {shlex.quote(self.dest)} && PYTHONPATH={shlex.quote(package)} {shlex.quote(interpreter)} model_request.py"
+                    python = shlex.quote(interpreter)
+                    command = (
+                        f"if cd {shlex.quote(self.dest)} && command -v {python} >/dev/null && test -r model_request.py; "
+                        f"then PYTHONPATH={shlex.quote(package)} exec {python} model_request.py; "
+                        "else echo bridge_preflight_failed >&2; exit 78; fi"
+                    )
+                    transport = folder / ("transport" + suffix + ".json")
                     payload = json.dumps(req, ensure_ascii=False)
                     for transport_attempt in range(1, 4):
                         # The remote worker locks the exact request key and checks its payload
@@ -367,12 +424,51 @@ class Gateway:
                             note, retryable = "response timeout", True
                         else:
                             if not run.returncode:
-                                save(result, json.loads(run.stdout))
-                                break
-                            note = run.stderr[-700:]
-                            if "provider_unknown:" in note or "idempotency_conflict:" in note:
-                                raise RuntimeError(note)
-                            retryable = run.returncode == 255
+                                try:
+                                    envelope = json.loads(run.stdout)
+                                    if not isinstance(envelope.get("response"), dict):
+                                        raise ValueError("missing response envelope")
+                                except (AttributeError, ValueError):
+                                    note, retryable = "unreadable bridge response", True
+                                else:
+                                    save(result, envelope)
+                                    break
+                            elif (
+                                run.returncode == 78
+                                and run.stderr.strip().endswith(
+                                    "bridge_preflight_failed"
+                                )
+                                and not previous_unknown
+                            ):
+                                for account in accounts:
+                                    account.cancel_unsent(req["key"])
+                                save(
+                                    folder / ("not-sent" + suffix + ".json"),
+                                    {
+                                        "key": req["key"],
+                                        "sent": False,
+                                        "reason": "bridge_preflight_failed",
+                                    },
+                                )
+                                save(
+                                    transport,
+                                    {
+                                        "wire_key": req["key"],
+                                        "status": "bridge_preflight_failed",
+                                    },
+                                )
+                                raise RuntimeError(
+                                    "bridge_preflight_failed before model dispatch"
+                                )
+                            else:
+                                note = run.stderr[-700:]
+                                if (
+                                    "provider_unknown:" in note
+                                    or "idempotency_conflict:" in note
+                                ):
+                                    raise RuntimeError(note)
+                                retryable = run.returncode == 255
+                        previous_unknown = True
                         save(folder / ("transport" + suffix + ".json"), {
                             "wire_key":req["key"], "attempt":transport_attempt,
                             "retryable":retryable,"status":"reply_unknown"
@@ -403,9 +499,12 @@ class Gateway:
                 expected = {"glm": "glm-5.3-flash", "qwen": "qwen3.8-omni-flash"}[
                     engine
                 ]
-                assert response.get("model") == expected and isinstance(
-                    response.get("usage", {}).get("total_tokens"), int
-                )
+                if (
+                    response.get("model") != expected
+                    or type((response.get("usage") or {}).get("total_tokens"))
+                    is not int
+                ):
+                    raise ValueError("provider response model or token receipt mismatch")
                 return response
             error = response.get("error", {})
             if str(error.get("code")) not in ("429", "1302", "1305"):

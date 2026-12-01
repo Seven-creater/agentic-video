@@ -80,3 +80,11 @@ python ops/agent/relation_edit/run_case.py "$MANIFEST" "$FILM" "$BATCH_DIR" \
 整批入口为 `python ops/agent/relation_edit/run_batch.py "$MANIFEST" "$BATCH_DIR" --limits "$GLM_CALLS" "$GLM_TOKENS" "$JUDGE_CALLS" "$JUDGE_TOKENS" --evaluate`。可重复传 `--film` 指定专项范围。首次启动保存各片原声范围、指纹、片序、素材库、代码、经验和配额。重启使用同一命令和目录，单片失败的日志及已完成片的冻结结果都保留。按计划选用片号，调参用过的片单列。
 
 冻结后的带声参考和带声成片各自独立回答原声时钟的首、中、末转写区间。评审只收到时间，先自由辨认，再比对说话人在故事中的作用。ASR 粗分段可以跨句，三段抽查仅覆盖列出的区间。声画判断矛盾、观测缺失或归属不明时保留未知。短句嘴部复核可另用逐句专项。
+
+### 中断、交付与经验回查
+
+主剪预算恢复沿用原生调用编号和实际拒绝草稿。遇到 `provider_unknown` 时保留原运行目录和账本，同键取回。生产网桥的同一目录默认每个模型最多同时执行 3 个请求。远端可用 `MONTAGE_PROVIDER_CONCURRENCY` 设置额度，同机多个网桥可将 `MONTAGE_PROVIDER_SLOT_DIR` 指向同一锁目录。部署网桥时需一起更新远端的 `model_request.py`。
+
+批次调度和 `run_batch.py --reconcile BATCH` 都会更新 `dispatch/alerts.json`。冻结视频缺失或哈希、音轨、帧数、时间线不符时，先按 `resume_at` 恢复该阶段。模型花费分别从制作和独立测评账本读取，未结算请求在告警中保留。
+
+主剪可用 `EDIT_CONTEXT_FOLD=1` 启用工作上下文折叠。GLM 可以通过 `read_context` 分页读回证据，通过 `recall_action` 查完整历史回执。默认值为 0，便于与已验收首剪做同输入对照。人工反馈可用 `experience_release.py feedback ROOT --film-sha SHA --text 原话` 绑定成片。定位到具体区间时可加 `--frames 起帧 止帧`。候选流程的晋级继续走单独的留出片实验。

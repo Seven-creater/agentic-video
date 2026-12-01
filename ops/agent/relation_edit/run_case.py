@@ -41,6 +41,91 @@ def production_code_sha():
     ).hexdigest()
 
 
+class FrozenArtifactError(ValueError):
+    def __init__(self, status, detail):
+        super().__init__(detail)
+        self.status = status
+
+
+def verify_frozen_media(record, folder, expected_audio, frames, parent=None):
+    file = Path(record.get("file") or "")
+    if not file.is_file():
+        raise FrozenArtifactError("missing_artifact", f"冻结视频缺失: {file}")
+    digest = sha(file)
+    if record.get("sha256") != digest:
+        raise FrozenArtifactError("invalid_artifact", "冻结视频指纹不符")
+    version = record.get("version")
+    timeline = folder / f"v{version}.json"
+    cuts = record.get("cuts")
+    if timeline.is_file():
+        try:
+            witness = read(timeline)
+            if not isinstance(witness, dict):
+                raise ValueError("时间线需要对象")
+        except (OSError, ValueError) as err:
+            raise FrozenArtifactError(
+                "invalid_artifact", f"无法读取提交时间线: {err}"
+            ) from err
+        signature = witness.get("sha256") or witness.get("file_sha")
+        if (signature and signature != digest) or (
+            cuts is not None and cuts != witness.get("cuts")
+        ):
+            raise FrozenArtifactError("invalid_artifact", "提交的时间线与冻结记录不符")
+        cuts = witness.get("cuts")
+    if cuts is None and parent and parent.get("sha256") == digest:
+        cuts = parent.get("cuts")
+    if not cuts:
+        raise FrozenArtifactError("missing_artifact", "缺少该版本的剪辑时间线")
+    try:
+        streams = inspect(file)
+        from fractions import Fraction
+
+        video = next(s for s in streams if s["codec_type"] == "video")
+        actual = int(video["nb_frames"])
+        for cut in cuts:
+            if (
+                not isinstance(cut["source"], str)
+                or not cut["source"]
+                or type(cut["start"]) is not int
+                or cut["start"] < 0
+                or type(cut["frames"]) is not int
+                or cut["frames"] <= 0
+            ):
+                raise ValueError("冻结时间线含无效源段")
+        if (
+            Fraction(video["avg_frame_rate"]) != 30
+            or actual != frames
+            or sum(c["frames"] for c in cuts) != actual
+            or audio_hash(file) != expected_audio
+        ):
+            raise ValueError("冻结帧数、时间线长度或原配音校验失败")
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        StopIteration,
+        ZeroDivisionError,
+        subprocess.SubprocessError,
+    ) as err:
+        raise FrozenArtifactError("invalid_artifact", str(err)) from err
+    return cuts
+
+
+def changed_story_scenes(story, before, after):
+    from media_tools import expand
+
+    old, new = expand(before), expand(after)
+    if len(old) != len(new):
+        raise ValueError("两版不在同一配音时钟")
+    return [
+        s["id"]
+        for s in story.get("scenes", [])
+        if s.get("kind", "main") == "main"
+        and old[max(0, round(s["a"] * 30) - 1) : round(s["b"] * 30) + 1]
+        != new[max(0, round(s["a"] * 30) - 1) : round(s["b"] * 30) + 1]
+    ]
+
+
 def freeze_speech_budget(folder, parent, audio, expected_frames):
     # A budget stop is deterministic. Only a previously committed timeline may be delivered.
     path = Path(parent["file"])
@@ -102,6 +187,7 @@ def run(manifest, film, batch, evaluate=False):
             "glm": "glm-5.3-flash",
             "judge": "qwen3.8-omni-flash",
             "group": "B",
+            "context_fold": os.environ.get("EDIT_CONTEXT_FOLD","0"),
             "budgets": {
                 k: os.environ.get(k, default)
                 for k, default in (
@@ -182,12 +268,27 @@ def run(manifest, film, batch, evaluate=False):
 
         def step(name, script, *args, overrides=None):
             done = root / (name + "-done.json")
+            files = expected.get(name, [])
+            if name == "judge":
+                folder = f"{final['sha256'][:16]}-{sha(reference)[:12]}-cues-{sha(clock)[:12]}"
+                files = [root / "independent-eval" / folder / "result.json"]
             if done.exists():
                 receipts = read(done).get("outputs", {})
-                if receipts and all(
+                if {Path(k).resolve() for k in receipts} == {f.resolve() for f in files} and all(
                     Path(p).is_file() and sha(Path(p)) == h for p, h in receipts.items()
                 ):
                     return
+                if name in ("edit", "speech") and all(f.is_file() for f in files):
+                    failure = {
+                        "status": "invalid_artifact",
+                        "stage": name,
+                        "resume_at": name,
+                        "quality_status": "unverified",
+                        "reason": "冻结清单和阶段回执不符",
+                    }
+                    save(root / "outcome.json", failure)
+                    save(root / "metrics.json", summarize(root))
+                    raise FrozenArtifactError(failure["status"], failure["reason"])
             # Once the reference is known, pure visual/narration cases use their entire share.
             dialogue = (
                 name == "reference"
@@ -229,6 +330,8 @@ def run(manifest, film, batch, evaluate=False):
                 category = "budget" if "BudgetExceeded" in tail else "stage_failed"
                 if "provider_unknown" in tail:
                     category = "provider_unknown"
+                if "bridge_preflight_failed before model dispatch" in tail:
+                    category = "bridge_unavailable"
                 if "upload_failed before model dispatch" in tail:
                     category = "media_upload_failed"
                 failure = {
@@ -263,16 +366,6 @@ def run(manifest, film, batch, evaluate=False):
                         save(root / "outcome.json", failure)
                     save(root / "metrics.json", summarize(root))
                     raise RuntimeError(f"{name}: {category}, see {logfile}")
-            files = expected.get(name, [])
-            if name == "judge":
-                folder = (
-                    final["sha256"][:16]
-                    + "-"
-                    + sha(reference)[:12]
-                    + "-cues-"
-                    + sha(clock)[:12]
-                )
-                files = [root / "independent-eval" / folder / "result.json"]
             if not files or not all(f.is_file() for f in files):
                 raise ValueError("stage lacks result: " + name)
             save(done, {"finished": True, "outputs": {str(f): sha(f) for f in files}})
@@ -308,6 +401,33 @@ def run(manifest, film, batch, evaluate=False):
         parent = edit / "B"
         frozen = read(parent / "frozen.json")
         final = frozen
+        expected_audio, frames = audio_hash(audio), read(clock)["total_frames"]
+
+        def verify(record, folder, stage):
+            try:
+                return verify_frozen_media(
+                    record, folder, expected_audio, frames, frozen
+                )
+            except FrozenArtifactError as error:
+                failure = {
+                    "status": error.status,
+                    "quality_status": "unverified",
+                    "stage": stage,
+                    "reason": str(error),
+                    "resume_at": stage,
+                    "expected_sha256": record.get("sha256"),
+                }
+                save(root / "outcome.json", failure)
+                save(root / "metrics.json", summarize(root))
+                raise
+
+        if (
+            frozen.get("file")
+            or frozen.get("cuts")
+            or frozen.get("version", -1) >= 0
+            or frozen.get("status") == "complete"
+        ):
+            verify(frozen, parent, "edit")
         story = narrative(read(refroot / film / "scoped-local.json")["record"])
         mouth = root / "speech"
         if frozen.get("file") and story["has_dialogue"]:
@@ -323,11 +443,72 @@ def run(manifest, film, batch, evaluate=False):
             )
             final = read(mouth / "dialogue-frozen.json")
         # A successful dialogue patch does not certify the unchanged narrative of its parent.
-        pending_story = frozen.get("pending_scenes", [])
+        original_pending = frozen.get("pending_scenes", [])
+        pending_story = list(original_pending)
+        if final is not frozen:
+            cuts = verify(
+                final,
+                parent if final.get("from_stage") == "initial_edit" else mouth,
+                "speech",
+            )
+            affected = changed_story_scenes(story, frozen["cuts"], cuts)
+            certificate = final.get("story_review") or {}
+            verified = (
+                certificate.get("film_sha") == final["sha256"]
+                and certificate.get("parent_sha") == frozen["sha256"]
+                and certificate.get("clock_sha") == sha(clock)
+            )
+            pending_story = sorted(
+                (set(original_pending) - set(affected))
+                | {
+                    s
+                    for s in affected
+                    if not verified
+                    or (certificate.get("scenes", {}).get(s) or {}).get("supported")
+                    is not True
+                }
+            )
+        parent_verified = frozen.get("status") == "complete"
+        # A later complete stop may clear precisely the earlier, demonstrable blockers.
+        # An explicit incomplete stop, a budget stop, or an unverified cast stays visible.
+        if (
+            not parent_verified
+            and frozen.get("model_requested_status") == "complete"
+            and final.get("stop") == "model"
+            and final.get("status") == "complete"
+            and (original_pending or frozen.get("pending"))
+            and (parent / "state.json").is_file()
+        ):
+            parent_state = read(parent / "state.json")
+            cast_ok = (parent_state.get("ensemble") or {}).get(
+                "feasible_from_visible_pairs"
+            ) is not False
+            cue_ranges = [row["out"] for row in read(clock).get("lines", [])]
+            from collections import defaultdict
+
+            role_frames = defaultdict(set)
+            for item in final.get("verified_dialogue", []):
+                role_frames[item["role"]].update(range(*item["out"]))
+            ownership = parent_state.get("expected_speakers", {})
+            covered = True
+            for cue in frozen.get("pending", []):
+                expected = ownership.get(str(cue), [])
+                if not expected or not 1 <= cue <= len(cue_ranges):
+                    covered = False
+                    break
+                for item in expected:
+                    role, span = (
+                        (item["role"], item["out"])
+                        if isinstance(item, dict)
+                        else (item, cue_ranges[cue - 1])
+                    )
+                    if not set(range(*span)).issubset(role_frames[role]):
+                        covered = False
+            parent_verified = cast_ok and covered and not pending_story
         quality = (
             "complete"
             if (
-                frozen.get("status") == final.get("status") == "complete"
+                parent_verified and final.get("status") == "complete"
                 and not pending_story
                 and not final.get("pending")
             )
@@ -337,7 +518,8 @@ def run(manifest, film, batch, evaluate=False):
             root / "outcome.json",
             {
                 "quality_status": quality,
-                "parent_pending_scenes": pending_story,
+                "parent_pending_scenes": original_pending,
+                "final_pending_scenes": pending_story,
                 "initial_edit": frozen,
                 "stage_stops": {
                     "edit": frozen.get("status"),
@@ -359,7 +541,9 @@ def run(manifest, film, batch, evaluate=False):
                     if final is not frozen
                     else None,
                 },
-                "first_cut": str(parent / "v0.mp4"),
+                "first_cut": str(parent / "v0.mp4")
+                if (parent / "v0.mp4").is_file()
+                else None,
             },
         )
         if evaluate and final.get("file"):

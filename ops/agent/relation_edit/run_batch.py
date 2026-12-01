@@ -10,7 +10,34 @@ from action_io import run_lock
 from case_metrics import summarize
 from media_tools import read, save, sha
 from preflight import check
-from run_case import production_code_sha
+from run_case import FrozenArtifactError, production_code_sha, verify_frozen_media
+
+
+def save_dispatch(path, snapshot):
+    save(path, snapshot)
+    alerts = []
+    for row in snapshot["cases"]:
+        signals = {}
+        if row.get("exit_code") and row.get("recovery_status") != "evaluated":
+            signals["exit_code"] = row["exit_code"]
+        if row.get("status") in (
+            "provider_unknown",
+            "stage_failed",
+            "invalid_artifact",
+            "missing_artifact",
+        ):
+            signals["status"] = row["status"]
+        for stage in ("production", "evaluation"):
+            metrics = row.get(stage, {})
+            for key in ("unsettled", "unknown_usage"):
+                if metrics.get(key):
+                    signals[f"{stage}.{key}"] = metrics[key]
+        if signals:
+            alerts.append({"case": row["id"], "signals": signals})
+    save(
+        path.with_name("alerts.json"),
+        {"processed": len(snapshot["cases"]), "open": alerts},
+    )
 
 
 def reconcile(batch):
@@ -23,23 +50,85 @@ def reconcile(batch):
             with run_lock(root):
                 metrics = summarize(root)
                 outcome = metrics["outcome"]
+                backup = root / "unavailable-outcome.json"
+                recovering = (
+                    outcome.get("status") in ("invalid_artifact", "missing_artifact")
+                    and backup.is_file()
+                )
+                if recovering:
+                    outcome = read(backup)
                 final = outcome.get("final", {})
                 if not final.get("file"):
+                    if outcome.get("status") in (
+                        "invalid_artifact",
+                        "missing_artifact",
+                    ):
+                        row.update(
+                            status=outcome["status"],
+                            quality_status="unverified",
+                            autonomous_finish=False,
+                            recovery_status="artifact_unavailable",
+                            evaluation_status="unverified",
+                        )
                     continue
-                film = Path(final["file"])
                 episode = read(root / "episode.json")
                 pre = read(root / "preflight.json")
                 ref, clock = episode["reference"], episode["timing"]["clock"]
+                stage = (
+                    "edit/B"
+                    if final == outcome.get("initial_edit")
+                    or final.get("from_stage") == "initial_edit"
+                    else "speech"
+                )
                 if (
-                    not film.is_file()
-                    or sha(film) != final["sha256"]
-                    or (
-                        ref != pre["reference_sha256"]
-                        or clock != pre["clock_sha256"]
-                        or episode["timing"]["audio"] != pre["audio_hash"]
-                    )
+                    ref != pre["reference_sha256"]
+                    or clock != pre["clock_sha256"]
+                    or episode["timing"]["audio"] != pre["audio_hash"]
                 ):
-                    raise ValueError("冻结成片或源输入指纹不一致")
+                    raise ValueError("冻结源输入指纹不一致")
+                try:
+                    verify_frozen_media(
+                        final,
+                        root / stage,
+                        pre["audio_hash"],
+                        pre["frames"],
+                        outcome.get("initial_edit"),
+                    )
+                except FrozenArtifactError as error:
+                    row.update(
+                        status=error.status,
+                        quality_status="unverified",
+                        autonomous_finish=False,
+                        recovery_status="artifact_unavailable",
+                        evaluation_status="unverified",
+                        reason=str(error),
+                    )
+                    row.pop("evaluation_result_sha256", None)
+                    save(backup, outcome)
+                    save(
+                        root / "outcome.json",
+                        {
+                            "status": error.status,
+                            "quality_status": "unverified",
+                            "expected_sha256": final.get("sha256"),
+                            "reason": str(error),
+                            "resume_at": "edit" if stage == "edit/B" else "speech",
+                        },
+                    )
+                    save(root / "metrics.json", summarize(root))
+                    continue
+                if recovering:
+                    save(root / "outcome.json", outcome)
+                    backup.unlink()
+                    metrics = summarize(root)
+                    row.update(
+                        status=outcome["status"],
+                        quality_status=outcome.get("quality_status", "unverified"),
+                        recovery_status="media_verified",
+                        autonomous_finish=outcome.get("autonomous_finish"),
+                    )
+                    row.pop("reason", None)
+                    save(root / "metrics.json", metrics)
                 folder = f"{final['sha256'][:16]}-{ref[:12]}-cues-{clock[:12]}"
                 report = root / "independent-eval" / folder / "result.json"
                 if not report.exists():
@@ -81,7 +170,7 @@ def reconcile(batch):
                 if previous != {key: row.get(key) for key in previous}:
                     row.setdefault("prior_accounting", []).append(previous)
                 save(root / "metrics.json", metrics)
-        save(path, snapshot)
+        save_dispatch(path, snapshot)
         return snapshot
 
 
@@ -102,6 +191,7 @@ def run(manifest, batch, films, limits, evaluate, experience):
         "stage_limits": {
             k: os.environ.get(k)
             for k in (
+                "EDIT_CONTEXT_FOLD",
                 "EDIT_STEP_LIMIT",
                 "EDIT_CALL_LIMIT",
                 "EDIT_TOKEN_LIMIT",
@@ -168,7 +258,7 @@ def run(manifest, batch, films, limits, evaluate, experience):
             if child.returncode:
                 result["failure_log"] = str(folder / "dispatch.log")
             results.append(result)
-            save(
+            save_dispatch(
                 batch / "dispatch" / "results.json",
                 {"requested": len(films), "processed": len(results), "cases": results},
             )

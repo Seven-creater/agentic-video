@@ -5,7 +5,7 @@ from contextlib import contextmanager
 import fcntl
 import json
 from omni_story.agent.tool_contract import Rejected, call_receipts, parse_call, parse_record
-from media_tools import save
+from media_tools import read, save
 
 
 @contextmanager
@@ -105,6 +105,38 @@ class UnresolvedDraft(ValueError):
         super().__init__(str(receipt["error"]))
 
 
+def interrupted_action(root, key, attempts=3):
+    """Recover only acknowledged rejections, never bypass an uncertain send."""
+    saved = None
+    for i in range(attempts):
+        tag = key if not i else f"{key}-fix{i}"
+        location = root / "ledger" / tag
+        failure = location / "rejected.json"
+        if not failure.is_file():
+            break
+        # A throttled wire attempt has no decision; use the response carrying choices.
+        choices = next(
+            (
+                reply
+                for path in reversed(sorted(location.glob("response*.json")))
+                if (reply := read(path)["response"].get("choices"))
+            ),
+            None,
+        )
+        if not choices:
+            raise ValueError(f"拒绝回执缺原生响应: {tag}")
+        msg = choices[0]["message"]
+        receipt = read(failure)
+        history = list(read(location / "request.json").get("history", []))
+        history += (
+            call_receipts(msg, receipt)
+            if msg.get("tool_calls")
+            else [{"role": "user", "content": compact(receipt)}]
+        )
+        saved = {"pending": receipt, "history": history, "attempt": i + 1, "key": key}
+    return saved
+
+
 def native_action(
     gateway,
     key,
@@ -124,15 +156,18 @@ def native_action(
     split_observation=None,
     text_only_repairs=False,
     grow_truncated_output=False,
+    start_attempt=0,
 ):
     history = list(history)
-    retry_without_media = False
+    retry_without_media = start_attempt > 0 and (pending or {}).get("next_media") == "reuse_text_observations"
     draft = (pending or {}).get("draft")
     revision = (pending or {}).get("draft_revision", 0)
     next_limit = limit
     if grow_truncated_output and ((pending or {}).get("finish_reason") == "length" or (pending or {}).get("output_truncated")):
         next_limit = min(8192, max(limit, (pending or {}).get("output_limit", limit) * 2))
-    for attempt in range(attempts):
+    if start_attempt >= attempts:
+        raise UnresolvedDraft(pending, history)
+    for attempt in range(start_attempt, attempts):
         offered = list(schemas)
         edit = next(
             (s for s in schemas if s["function"]["name"] == "submit_timeline"), None
@@ -182,9 +217,22 @@ def native_action(
                 )
             )
         tag = key if attempt == 0 else f"{key}-fix{attempt}"
+        files = () if retry_without_media else media
+        wire = gateway.root / "ledger" / tag / "request.json"
+        if wire.is_file():
+            # The gateway checks the complete signature, including media hashes, before
+            # reusing or settling an existing key. Rebuild the original wire payload.
+            recorded = read(wire)
+            prompt, offered, next_limit = (
+                recorded["prompt"],
+                recorded["tools"],
+                recorded["max_tokens"],
+            )
+            history = list(recorded.get("history", []))
+            if not recorded["media"]:
+                files = ()
         answer = gateway.call(
-            tag, "glm", prompt, () if retry_without_media else media,
-            tools=offered, limit=next_limit, history=history
+            tag, "glm", prompt, files, tools=offered, limit=next_limit, history=history
         )
         choice = answer["choices"][0]
         msg = choice["message"]

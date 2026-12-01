@@ -8,6 +8,31 @@ from media_tools import read, save
 from request_budget import RATE_LIMITED, response_status
 
 
+def executed_refs(event):
+    result = event.get("result", event.get("receipt", {}))
+    if not result or event["tool"] == "rejected" or result.get("executed") is False:
+        return set()
+    args = event.get("args", {})
+    if "individual_results" not in result:
+        return set(result.get("cited_experience", args.get("experience_refs", [])))
+    children = result["individual_results"]
+    jobs = [
+        job
+        for key in ("queries", "inspections", "reads", "jobs")
+        for job in args.get(key, [])
+    ]
+    if not jobs and event.get("call_id"):
+        jobs = [{"id": event["call_id"], "args": args}]
+    return {
+        ref
+        for job in jobs
+        if job.get("id") in children
+        and "error" not in job
+        and children[job["id"]].get("executed") is not False
+        for ref in job.get("args", {}).get("experience_refs", [])
+    }
+
+
 def summarize(root):
     counts = {"production": Counter(), "evaluation": Counter()}
     for reqfile in root.glob("**/ledger/*/request*.json"):
@@ -127,6 +152,9 @@ def summarize(root):
                     "query": q,
                     "status": r.get("status"),
                     "strict_search_executed": r.get("strict_search_executed"),
+                    "actor_match_count": r.get("actor_match_count"),
+                    "lexical_match_count": r.get("lexical_match_count"),
+                    "observed_on_page": r.get("observed_on_page"),
                     "offered": sorted(
                         r.get("windows", {}).keys()
                         | r.get("suggested_windows", {}).keys()
@@ -163,6 +191,15 @@ def summarize(root):
             "film_sha"
         ) and review.get("film_sha"):
             outcome["human_review"] = review
+    initial_pool = next(
+        (
+            path
+            for path in (root / "edit/initial-pool.json", root / "initial-pool.json")
+            if path.is_file()
+        ),
+        None,
+    )
+    initial_only = timeline <= set(read(initial_pool)) if timeline and initial_pool else None
     noops = [e for e in events if e.get("result", {}).get("changed_frames") == 0]
     return {
         **{k: dict(v) for k, v in counts.items()},
@@ -174,16 +211,30 @@ def summarize(root):
         "read_children": dict(children),
         "shown_refs": dict(shown_refs),
         "zero_frame_edits": len(noops),
+        "queries_without_final_use": (
+            sum(not q["in_last_timeline"] for q in search_queries)
+            if timeline is not None
+            else None
+        ),
+        "final_uses_initial_pool_only": initial_only,
         "explicit_rechecks": sum(e["tool"].startswith("recheck") for e in events),
         "executed_cited_refs": sorted(
+            {ref for e in events for ref in executed_refs(e)}
+        ),
+        "effective_cited_refs": sorted(
             {
                 ref
                 for e in events
-                if e["tool"] != "rejected"
-                and e.get("result", e.get("receipt", {})).get("executed") is not False
-                for ref in e.get("result", e.get("receipt", {})).get(
-                    "cited_experience", e.get("args", {}).get("experience_refs", [])
-                )
+                if e.get("result", {}).get("changed_frames") != 0
+                for ref in executed_refs(e)
+            }
+        ),
+        "changed_cited_refs": sorted(
+            {
+                ref
+                for e in events
+                if e.get("result", {}).get("changed_frames", 0) > 0
+                for ref in executed_refs(e)
             }
         ),
         "cited_refs": [

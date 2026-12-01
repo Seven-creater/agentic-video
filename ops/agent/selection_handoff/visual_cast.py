@@ -356,7 +356,7 @@ def choose(gateway, root, film, group, reference, catalog):
                 active = preview
             for hit in receipt.get("individual_results", {"one": receipt}).values():
                 if "windows" in hit:
-                    candidate_access(hit, sampled, "inspect_windows")
+                    candidate_access(hit, sampled, "inspect_windows", sampled)
         if experience:
             receipt["shown_experience"] = shown_refs(experience)
             receipt["cited_experience"] = sorted(

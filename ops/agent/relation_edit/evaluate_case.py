@@ -358,6 +358,7 @@ def run(root, reference, clock=None):
         "independent_speech_answers": heard,
         "audio_observation_conflict": conflict,
     }
+    raw_verdict = None
     if any(x["status"] != "observed" for x in reads.values()):
         verdict = {"status": "unknown", "why": "至少一份独立观察不可用"}
     else:
@@ -384,6 +385,9 @@ def run(root, reference, clock=None):
         )
         try:
             verdict = parse_record(answer["choices"][0])
+            from copy import deepcopy
+
+            raw_verdict = deepcopy(verdict)
             items = verdict["items"]
             if (
                 len(items) != 4
@@ -504,6 +508,7 @@ def run(root, reference, clock=None):
             )
     if any(i.get("status") == "unknown" for i in verdict.get("items", [])):
         verdict["status"] = "needs_review"
+    human = read(root / "human-review.json") if (root / "human-review.json").is_file() else None
     save(
         folder / "result.json",
         {
@@ -515,6 +520,11 @@ def run(root, reference, clock=None):
             "blind_cue_times": anchors,
             "exact_source_restarts_after_blind_read": restarts,
             "independent_restart_review": playback,
+            "blind_verdict": raw_verdict,
+            "adjudicated_verdict": verdict,
+            "human_review": human
+            if human and human.get("film_sha") == sha(film)
+            else None,
             "verdict": verdict,
         },
     )

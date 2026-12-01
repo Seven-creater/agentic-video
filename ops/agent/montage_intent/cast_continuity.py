@@ -51,7 +51,7 @@ def catalog_pairs(windows):
 
 
 def window_search(windows, actors, query, offset=0, limit=12, bindings=()):
-    terms = set(re.findall(r"(?=([\u3400-\u9fff]{2}))", query.lower()))
+    terms = set(re.findall(r"(?=([\u3400-\u9fff]{2}))", query.lower())) | set(re.findall(r"[a-z0-9_]+", query.lower()))
     known = {actor for item in windows.values() for actor in item["people"]}
     mapping = {
         row["role"]: row["actor_id"]
@@ -74,18 +74,21 @@ def window_search(windows, actors, query, offset=0, limit=12, bindings=()):
         # Keep exact results separate. Alternative windows may be inspected, never auto-selected.
         fallback = window_search(windows,[a for a in actors if a in known],query,offset,limit)
         nearby = sorted({a for hit in fallback["windows"].values() for a in hit["people"]})
-        return {"total":None,"strict_search_executed":False,"library_exhausted":False,"offset":offset,"windows":{},"status":"unknown_catalog_actor",
+        return {"total":None,"actor_match_count":None,"lexical_match_count":None,"page_count":0,"observed_on_page":None,"strict_search_executed":False,"library_exhausted":False,"offset":offset,"windows":{},"status":"unknown_catalog_actor",
                 "unmatched":unknown,"available_labels_in_suggestions":nearby,
                 "suggested_windows":fallback["windows"],"alternative_total":fallback["total"],
                 "hint":"actors 需填库内标签。剧情角色ID不等于目录标签。可点看建议窗、自选上列标签，或清空actors按外观词搜。"}
     rows = []
     wanted = set(actors)
+    actor_count = lexical_count = 0
     for k, item in windows.items():
         people = set(item["people"])
         if not wanted <= people:
             continue
         text = " ".join([*people, item["action"], item["speech"]])
-        hits = sum(t in text for t in terms)
+        hits = sum(t in text.lower() for t in terms)
+        actor_count += 1
+        lexical_count += int(bool(hits))
         if not wanted and terms and not hits:
             continue
         # Two specified actors express a pair query. Keep crowd shots reachable lower down.
@@ -99,7 +102,17 @@ def window_search(windows, actors, query, offset=0, limit=12, bindings=()):
         rows.append((pair_only, reciprocal, hits, k))
     rows.sort(key=lambda x: (-int(x[0]), -int(x[1]), -x[2], x[3]))
     return {
-        "status": "catalog_hits" if rows else "no_matching_catalog_rows",
+        "status": (
+            "no_matching_catalog_rows"
+            if not rows
+            else "actor_only_alternatives"
+            if wanted and query.strip() and not lexical_count
+            else "catalog_hits"
+        ),
+        "actor_match_count": actor_count if wanted else None,
+        "lexical_match_count": lexical_count if query.strip() else None,
+        "page_count": len(rows[offset : offset + limit]),
+        "observed_on_page": None,
         "strict_search_executed": True,
         "count_scope": "目录过滤命中数；尚未核实可剪性",
         "total": len(rows),
@@ -116,10 +129,11 @@ def window_search(windows, actors, query, offset=0, limit=12, bindings=()):
     }
 
 
-def candidate_access(result, pool, inspect_tool):
+def candidate_access(result, pool, inspect_tool, observed=None):
     """Expose the actual edit prerequisite on the receipt where a candidate is discovered."""
     hits = result.get("windows", {}).keys() | result.get("suggested_windows", {}).keys()
     available = hits.intersection(pool)
+    result["observed_on_page"] = len(hits.intersection(observed)) if observed is not None else None
     result["already_available"] = sorted(available)
     result["catalog_only"] = sorted(hits - available)
     if result["catalog_only"]:
@@ -165,6 +179,7 @@ def search_memory(events, windows, pool, cuts):
                 "status": hits.get("status"),
                 "suggested_windows": list(hits.get("suggested_windows", {}))[:4],
                 "total": hits["total"],
+                **{k: hits.get(k) for k in ("actor_match_count", "lexical_match_count", "page_count", "observed_on_page")},
                 "for_comparison": dict(list(candidates.items())[:4]),
                 "now_in_pool": [k for k in candidates if k in pool],
                 "actually_cut": [k for k in candidates if k in used],

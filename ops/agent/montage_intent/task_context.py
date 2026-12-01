@@ -74,7 +74,7 @@ def experience_packet(stage, reference, windows, signals=()):
     if snap is None:
         return {}
     goal = json.dumps(narrative(reference), ensure_ascii=False)
-    info = context(snap, stage, goal + " " + " ".join(signals))
+    info = context(snap, stage, goal + "\n" + "\n".join(signals))
     facts = {k: hits for k, row in windows.items() if (hits := shot_facts(snap, row))}
     return {"snapshot": snap["sha256"], **info, "source_facts": facts}
 
@@ -102,8 +102,11 @@ def decision_experience(packet, schemas):
                 "look_current",
             ],
             "decide": [
+                "patch_timeline",
                 "edit_dialogue_lines",
                 "submit_timeline",
+                "finish",
+                "finish_dialogue",
                 "confirm_cast",
                 "confirm_handoff",
             ],

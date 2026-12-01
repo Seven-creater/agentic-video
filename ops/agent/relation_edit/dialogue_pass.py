@@ -11,6 +11,7 @@ from action_io import (
     compact,
     fn,
     native_action,
+    interrupted_action,
     run_lock,
     checked_json,
 )
@@ -198,6 +199,58 @@ def measure(film, cuts, lines, pool, observed, total):
     return rows
 
 
+def review_changed_story(folder, parent, now, story, clock, gw):
+    from edit import read_window, pending_scenes
+    from run_case import changed_story_scenes
+
+    version = now["version"]
+    film_sha = sha(folder / f"v{version}.mp4")
+    affected = changed_story_scenes(story, parent["cuts"], now["cuts"])
+    findings = {}
+
+    def ask(tag, prompt, media, limit, validate):
+        return checked_json(gw, tag, prompt, validate, media, limit)
+
+    for i, scene in enumerate(story.get("scenes", [])):
+        key = scene["id"]
+        if key not in affected:
+            continue
+        a, b = round(scene["a"] * 30), round(scene["b"] * 30)
+        if not 0 <= a < b <= sum(c["frames"] for c in now["cuts"]):
+            findings[key] = {
+                "supported": False,
+                "out": [a, b],
+                "error": "场次超出当前音轨",
+            }
+            continue
+        try:
+            review = read_window(
+                folder,
+                version,
+                {},
+                [],
+                a,
+                b,
+                False,
+                ask,
+                f"mouth-story-v{version}-{i}",
+                {"scenes": [scene]},
+                now["contract"]["cast"],
+            )
+            findings[key] = {
+                "supported": not pending_scenes({"scenes": [scene]}, [review], version),
+                "review": review,
+            }
+        except (ValueError, BudgetExceeded) as error:
+            findings[key] = {"supported": False, "out": [a, b], "error": str(error)}
+    return {
+        "film_sha": film_sha,
+        "parent_sha": parent["sha256"],
+        "clock_sha": clock,
+        "scenes": findings,
+    }
+
+
 def run(parent, folder, reference, audio, timing, recheck=False):
     with run_lock(folder):
         state = read(parent / "state.json")
@@ -236,6 +289,9 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             freeze = folder / "dialogue-frozen.json"
             if now["frozen"] and freeze.exists():
                 prior = read(freeze)
+                from run_case import verify_frozen_media
+
+                verify_frozen_media(prior, folder, contract["dub"], total, frozen)
                 if not recheck or (
                     not prior["pending"]
                     and "attribution" in prior
@@ -248,7 +304,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 )
                 now["frozen"] = False
                 now.pop("stop", None)
-                now["events"].append(
+                (now.setdefault("resumes", []) if now.get("pending_wire_key") else now["events"]).append(
                     {
                         "tool": "recheck_dialogue",
                         "result": {
@@ -607,7 +663,12 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                             {
                                 "args": e["args"],
                                 "搜索状态": e["result"].get("status"),
-                                "命中数": e["result"].get("total"),
+                                "可翻页目录数": e["result"].get("total"),
+                                "演员过滤数": e["result"].get("actor_match_count"),
+                                "含查询词的目录数": e["result"].get(
+                                    "lexical_match_count"
+                                ),
+                                "当页已看数": e["result"].get("observed_on_page"),
                                 "已入池": sorted(
                                     set(e["result"].get("windows", {})) & set(pool)
                                 ),
@@ -650,28 +711,34 @@ def run(parent, folder, reference, audio, timing, recheck=False):
             digest = hashlib.sha256(
                 compact([prompt, tools, now["history"]]).encode()
             ).hexdigest()[:12]
+            key = now.get("pending_wire_key", f"mouth-edit-{i}-{digest}")
+            interrupted = interrupted_action(folder, key)
             try:
                 name, args, msg = native_action(
                     gw,
-                    f"mouth-edit-{i}-{digest}",
+                    key,
                     prompt,
                     tools,
                     validate,
                     [] if now.get("seen_version") == version else [proxy_path],
                     text_only_repairs=True,
                     limit=3000,
-                    history=now["history"],
+                    history=interrupted["history"] if interrupted else now["history"],
+                    pending=interrupted["pending"] if interrupted else None,
+                    start_attempt=interrupted["attempt"] if interrupted else 0,
                     batch_reads=("inspect_dialogue_window",),
                 )
             except BudgetExceeded as exc:
-                now.update(frozen=True, stop="budget", reason=str(exc))
+                now.update(frozen=True, stop="budget", reason=str(exc), pending_wire_key=key)
                 break
             except UnresolvedDraft as error:
+                now.pop("pending_wire_key", None)
                 now["seen_version"] = version
                 now["events"].append({"tool": "rejected", "result": error.receipt})
                 now["history"] = error.history
                 save(statefile, now)
                 continue
+            now.pop("pending_wire_key", None)
             now["seen_version"] = version
             if name == "search_windows":
                 receipt = window_search(
@@ -681,7 +748,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                     args["offset"],
                     bindings=state["cast"],
                 )
-                candidate_access(receipt, pool, "inspect_dialogue_window")
+                candidate_access(receipt, pool, "inspect_dialogue_window", {s["source"] for s in slot_map.values()})
                 found = set(receipt["windows"]) | set(
                     receipt.get("suggested_windows", {})
                 )
@@ -867,6 +934,7 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 ),
             )
         poses = read(final_witness)
+        story_review = review_changed_story(folder, frozen, now, story, sha(Path(os.environ["DIALOGUE_CLOCK"])), gw)
         missing_motion = [
             l["line"]
             for l in final_scores
@@ -875,6 +943,17 @@ def run(parent, folder, reference, audio, timing, recheck=False):
         missing_primary = [
             l["line"] for l in final_focus if not l["clear"] or l["conflict"]
         ]
+        final_gaps = dialogue_gaps(
+            final_scores,
+            final_focus,
+            poses,
+            [
+                e["result"]
+                for e in now["events"]
+                if e["tool"] == "review_dialogue_line"
+                and e["result"].get("version") == now["version"]
+            ],
+        )
         save(
             folder / "dialogue-frozen.json",
             {
@@ -882,6 +961,8 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 "sha256": sha(film),
                 "file": str(film),
                 "stop": now.get("stop", "model"),
+                "cuts": now["cuts"],
+                "story_review": story_review,
                 "attribution": final_focus,
                 "status": now.get("status", "incomplete"),
                 "model_requested_status": now.get("model_requested_status"),
@@ -893,17 +974,12 @@ def run(parent, folder, reference, audio, timing, recheck=False):
                 "pose_evidence": poses,
                 "pending_motion": missing_motion,
                 "pending_primary": missing_primary,
-                "pending": dialogue_gaps(
-                    final_scores,
-                    final_focus,
-                    poses,
-                    [
-                        e["result"]
-                        for e in now["events"]
-                        if e["tool"] == "review_dialogue_line"
-                        and e["result"].get("version") == now["version"]
-                    ],
-                ),
+                "pending": final_gaps,
+                "verified_dialogue": [
+                    {"out": l["out"], "role": l["role"]}
+                    for number, l in enumerate(lines, 1)
+                    if number not in final_gaps and l.get("role") not in (None, "?")
+                ],
                 "source_restarts": repeated_source_ranges(now["cuts"]),
             },
         )

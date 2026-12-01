@@ -173,17 +173,30 @@ _EDIT_CUES = (
 
 
 def cue_score(cues, goal):
-    return sum(
-        bool(
-            cue in goal
-            or any(
-                any(term in cue for term in group)
-                and any(term in goal for term in group)
-                for group in _EDIT_CUES
-            )
-        )
-        for cue in cues
-    )
+    clauses = re.split(r"[，。；、！？,;\n]|但是|但|而且", goal)
+    score = 0
+    for cue in cues:
+        terms = {cue}
+        for group in _EDIT_CUES:
+            if any(t in cue for t in group):
+                terms.update(group)
+        active = False
+        for clause in clauses:
+            for match in re.finditer(
+                "|".join(map(re.escape, sorted(terms, key=len, reverse=True))), clause
+            ):
+                before, after = clause[: match.start()], clause[match.end() :]
+                negative = re.search(
+                    r"(没有|未见|未发现|未出现|无|不再|避免|无需|已(?:经)?(?:修复|解决|消除))[^，。；]{0,4}$",
+                    before,
+                )
+                resolved = re.match(
+                    r"(?:问题)?(?:现)?已(?:经)?(?:修复|解决|消失|消除)", after
+                )
+                unresolved = re.search(r"(?:没有|未|没)(?:能)?解决$", before)
+                active = bool(unresolved or not (negative or resolved))
+        score += int(active)
+    return score
 
 
 def context(snap, stage, goal):

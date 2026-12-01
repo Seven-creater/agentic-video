@@ -9,6 +9,39 @@ from omni_story.agent.experience import snapshot, publish
 from omni_story.agent.session import digest
 
 
+def record_feedback(root, film_sha, text, span=None):
+    from action_io import run_lock
+
+    with run_lock(root):
+        final = read(root / "outcome.json").get("final", {})
+        file = Path(final.get("file") or "")
+        if (
+            not file.is_file()
+            or final.get("sha256") != film_sha
+            or sha(file) != film_sha
+        ):
+            raise ValueError("用户反馈与冻结视频不符")
+        if not text.strip():
+            raise ValueError("需要保留用户反馈原话")
+        review = {"film_sha": film_sha, "scope": "whole_film", "text": text}
+        if span is not None:
+            frames = read(root / "preflight.json")["frames"]
+            if (
+                len(span) != 2
+                or any(type(v) is not int for v in span)
+                or not 0 <= span[0] < span[1] <= frames
+            ):
+                raise ValueError("反馈帧区间无效")
+            review.update(scope="frames", out=list(span))
+        active = root / "human-review.json"
+        if active.is_file():
+            prior = read(active)
+            save(root / "human-feedback" / (digest(prior) + ".json"), prior)
+        save(root / "human-feedback" / (digest(review) + ".json"), review)
+        save(active, review)
+        return review
+
+
 def freeze(store, library, catalog, donors, memory, track, out, candidate_id=None):
     if not donors:
         raise ValueError("provide donor reference files for provenance")
@@ -44,7 +77,7 @@ def freeze(store, library, catalog, donors, memory, track, out, candidate_id=Non
     return value
 
 
-def compare_case(root, packet):
+def compare_case(root, packet, required_ref=None):
     manifest = read(root / "episode.json")
     if manifest["experience"] != sha(packet):
         raise ValueError("episode did not use declared snapshot")
@@ -74,13 +107,8 @@ def compare_case(root, packet):
         or log["explicit_rechecks"]
     ):
         raise ValueError("trial unresolved or manually reopened")
-    candidates = {
-        r["ref"]
-        for r in read(packet)["snapshot"]["records"]
-        if r.get("track") == "candidate"
-    }
-    if candidates and not candidates.intersection(log["executed_cited_refs"]):
-        raise ValueError("candidate Skill 未被模型在实际动作中引用")
+    if required_ref and required_ref not in log["effective_cited_refs"]:
+        raise ValueError("候选 Skill 未绑定到成功动作或仅被无改动的提交引用")
     score = {i["dimension"]: i["status"] for i in report["verdict"]["items"]}
     status = (
         log["outcome"].get("model_status")
@@ -116,7 +144,7 @@ def qualify(a, b, base_packet, trial_packet, pairs):
     outcomes = []
     for left, right in pairs:
         ma, sa, ta, stop_a = compare_case(left, base_packet)
-        mb, sb, tb, stop_b = compare_case(right, trial_packet)
+        mb, sb, tb, stop_b = compare_case(right, trial_packet, required_ref=row["ref"])
         if {k: v for k, v in ma.items() if k != "experience"} != {
             k: v for k, v in mb.items() if k != "experience"
         }:
@@ -184,12 +212,19 @@ if __name__ == "__main__":
     f.add_argument(
         "--track", choices=["baseline", "stable", "candidate"], default="stable"
     )
+    feedback = sub.add_parser("feedback")
+    feedback.add_argument("root", type=Path)
+    feedback.add_argument("--film-sha", required=True)
+    feedback.add_argument("--text", required=True)
+    feedback.add_argument("--frames", type=int, nargs=2)
     q = sub.add_parser("qualify")
     for arg in ("store", "baseline", "candidate", "report"):
         q.add_argument(arg, type=Path)
     q.add_argument("--pair", nargs=2, type=Path, action="append", required=True)
     args = parser.parse_args()
-    if args.action == "freeze":
+    if args.action == "feedback":
+        record_feedback(args.root, args.film_sha, args.text, args.frames)
+    elif args.action == "freeze":
         freeze(
             args.store,
             args.library,
