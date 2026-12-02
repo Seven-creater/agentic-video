@@ -6,8 +6,9 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from fixed_dialogue_media import cached_film, digest, video
 from fixed_dialogue_timeline import mapping
-from media_tools import audio_hash, inspect, read, save, sha
+from media_tools import audio_hash, ff, inspect, read, save, sha
 from model_request import Gateway
 
 from omni_story.agent.tool_contract import parse_record
@@ -49,6 +50,51 @@ def check_pixels(sources, film, cuts):
         for cap in captures.values():
             cap.release()
     return errors
+
+
+def fits_inline(size):
+    return 4 * ((size + 2) // 3) < 10_000_000
+
+
+def blind_media(root, film):
+    if fits_inline(film.stat().st_size):
+        return film
+    audio = audio_hash(film)
+    frames = int(video(film)["nb_frames"])
+    for width, crf in [(640, 25), (480, 30)]:
+        key = digest(["blind-av", sha(film), width, crf])
+
+        def produce(target, width=width, crf=crf):
+            ff(
+                "-i",
+                film,
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-vf",
+                f"scale={width}:-2",
+                "-c:a",
+                "copy",
+                "-c:v",
+                "libx264",
+                "-threads",
+                2,
+                "-preset",
+                "veryfast",
+                "-crf",
+                crf,
+                "-movflags",
+                "+faststart",
+                target,
+            )
+            if int(video(target)["nb_frames"]) != frames or audio_hash(target) != audio:
+                raise ValueError("评测附件的帧数或原声发生改变")
+
+        proxy = cached_film(root, "review-" + key, key, produce)
+        if fits_inline(proxy.stat().st_size):
+            return proxy
+    raise ValueError("评测附件仍超过供应商体积上限，模型请求未发出")
 
 
 def audit(root, blind):
@@ -127,7 +173,22 @@ def audit(root, blind):
             "区分看到的、听到的和猜测，标出不清楚的秒数，尤其是对方接话和明显重复动作。不要因听清原声就判嘴部同步。"
             "返回 JSON，字段 story（自由复述）、speakers（按时间顺序的简短记录）、weak_spots（数组，可为空）。"
         )
-        answer = g.call("blind-" + sha(film)[:16], "qwen", prompt, [film], limit=1600)
+        attachment = blind_media(evaluation, film)
+        signature = sha(film) if attachment == film else sha(attachment)
+        save(
+            evaluation / "附件来源.json",
+            {
+                "frozen_sha": sha(film),
+                "attachment_sha": signature,
+                "bytes": attachment.stat().st_size,
+                "frames": count,
+                "copied_audio": audio,
+                "file": str(attachment.resolve()),
+            },
+        )
+        answer = g.call(
+            "blind-" + signature[:16], "qwen", prompt, [attachment], limit=1600
+        )
         value = parse_record(answer["choices"][0])
         save(
             evaluation / "观众读数.json",
