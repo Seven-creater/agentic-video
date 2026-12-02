@@ -512,6 +512,28 @@ def test_repair_one_incomplete_audio_group(tmp_path):
     assert name == "assemble_on_audio" and value["groups"][1] == groups[1]
 
 
+def test_audio_draft_reports_independent_groups_and_reserves_later_takes():
+    from fixed_dialogue_timeline import from_audio_anchors
+
+    take = {"source": "a", "source_start_frame": 0}
+    groups = [
+        {"until": "L1", "takes": [{**take, "play_frames": 20}, take]},
+        {"until": "END", "takes": [take, take]},
+    ]
+    with pytest.raises(Rejected) as caught:
+        from_audio_anchors({"groups": groups}, SOURCES, LINES, 50)
+    issues = caught.value.issues
+    assert [e["path"] for e in issues] == [
+        ["groups", 0, "takes", 0, "play_frames"],
+        ["groups", 1, "takes", 0, "play_frames"],
+    ]
+    assert "1..19" in issues[0]["message"] and "1..29" in issues[1]["message"]
+    groups[0]["takes"][0]["play_frames"] = 19
+    groups[1]["takes"][0] = {**take, "play_frames": 29}
+    edits = from_audio_anchors({"groups": groups}, SOURCES, LINES, 50)
+    assert [c["end"] for c in edits["cuts"]] == [19, 20, 49, 50]
+
+
 def test_review_seconds_become_frames_with_local_offset():
     from fixed_dialogue_loop import review_frames
 

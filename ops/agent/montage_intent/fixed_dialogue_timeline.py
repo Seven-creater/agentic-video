@@ -60,7 +60,7 @@ def audio_assembly(sources, lines, total):
     return fn(
         "assemble_on_audio",
         "按原声锚点快速做完整首剪。每组 from 自动承接上一组，until 填一个更晚的锚点，末组到 END。"
-        "可跨过任意中间锚点。每个 take 由你指定素材和源起帧，组末 take 省略 play_frames 则自动剪到该锚点；"
+        "可跨过中间锚点。每个 take 由你选素材和源起帧。组内非末刀必填 play_frames，给后续每刀至少留1帧；组末刀可省略刀长自动铺满。多组有误可一次重提完整剪表。"
         "要复用确实适合循环的说话近景可显式给 repeat_period_frames。原声不变。",
         {
             "groups": array(
@@ -70,47 +70,63 @@ def audio_assembly(sources, lines, total):
     )
 
 
+def _audio_group_cuts(group, n, start, end, sources, cut_budget):
+    cuts = []
+    pos = start
+    for j, take in enumerate(group["takes"]):
+        field = ["groups", n, "takes", j]
+        later = len(group["takes"]) - j - 1
+        maximum = end - pos - later
+        if maximum < 1:
+            fail(
+                field,
+                f"第{n + 1}组剩余{end - pos}帧，容不下余下{later + 1}刀；缩短前刀或减少刀数",
+            )
+        length = take.get("play_frames", end - pos)
+        if (later and "play_frames" not in take) or not 1 <= length <= maximum:
+            fail(
+                field + ["play_frames"],
+                f"第{n + 1}组此刀可用1..{maximum}帧，需为后续{later}刀预留时长。仅末刀可省略刀长。",
+            )
+        period = take.get("repeat_period_frames", length)
+        src = take["source_start_frame"]
+        available = sources[take["source"]]["frames"] - src
+        if min(period, length) > available:
+            fail(
+                field + ["source_start_frame"],
+                f"源起帧 {src} 后只剩 {available} 帧，需 {min(period, length)} 帧，换源入点或拆刀",
+            )
+        while length:
+            dur = min(period, length)
+            pos += dur
+            cuts.append({"source": take["source"], "start": src, "end": pos})
+            length -= dur
+            if len(cuts) > cut_budget:
+                fail(field, "展开超过200刀，请使用较长可复用近景")
+    if pos != end:
+        fail(
+            ["groups", n, "takes"],
+            f"还差{end - pos}帧，末刀可省 play_frames 自动铺至锚点",
+        )
+    return cuts
+
+
 def from_audio_anchors(args, sources, lines, total):
     marks = anchors(lines, total)
     pos = 0
     cuts = []
-    for n, g in enumerate(args["groups"]):
-        end = marks[g["until"]]
+    issues = []
+    for n, group in enumerate(args["groups"]):
+        end = marks[group["until"]]
         if end <= pos:
             fail(["groups", n, "until"], f"锚点需晚于当前成片帧 {pos}")
-        for j, t in enumerate(g["takes"]):
-            field = ["groups", n, "takes", j]
-            remaining = end - pos
-            length = t.get("play_frames", remaining)
-            if "play_frames" not in t and j != len(g["takes"]) - 1:
-                fail(
-                    field + ["play_frames"], f"仅组尾可省刀长；组内还剩 {remaining} 帧"
-                )
-            if length > remaining or length <= 0:
-                fail(
-                    field + ["play_frames"],
-                    f"本组剩余 {remaining} 帧，请填 1..{remaining} 或组尾省略",
-                )
-            period = t.get("repeat_period_frames", length)
-            src = t["source_start_frame"]
-            available = sources[t["source"]]["frames"] - src
-            if min(period, length) > available:
-                fail(
-                    field + ["source_start_frame"],
-                    f"源起帧 {src} 后只剩 {available} 帧，需 {min(period, length)} 帧，换源入点或拆刀",
-                )
-            while length:
-                dur = min(period, length)
-                pos += dur
-                cuts.append({"source": t["source"], "start": src, "end": pos})
-                length -= dur
-                if len(cuts) > 200:
-                    fail(field, "展开超过200刀，请使用较长可复用近景")
-        if pos != end:
-            fail(
-                ["groups", n, "takes"],
-                f"还差{end - pos}帧，末刀可省 play_frames 自动铺至锚点",
-            )
+        try:
+            cuts.extend(_audio_group_cuts(group, n, pos, end, sources, 200 - len(cuts)))
+        except Rejected as error:
+            issues.extend(error.issues)
+        pos = end
+    if issues:
+        raise Rejected(issues)
     if pos != total:
         fail(["groups", -1, "until"], f"最后一组应铺至END，仍缺{total - pos}帧")
     return {"cuts": cuts}
