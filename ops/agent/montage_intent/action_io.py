@@ -152,6 +152,7 @@ def native_action(
     batch_searches=False,
     batch_reviews=False,
     batch_reads=(),
+    independent_reads=(),
     rejected_hint=None,
     split_observation=None,
     text_only_repairs=False,
@@ -258,7 +259,8 @@ def native_action(
                 read_batches["search_windows"] = ("parallel_search", "queries")
             if batch_reviews:
                 read_batches["look_current"] = ("look_ranges", "reads")
-            if len(calls) > 1 and len(kinds) == 1 and kinds <= read_batches.keys():
+            mixed = len(kinds) > 1 and kinds.issubset(independent_reads)
+            if len(calls) > 1 and (mixed or (len(kinds) == 1 and kinds <= read_batches.keys())):
                 if len({call["id"] for call in calls}) != len(calls):
                     raise ValueError("重复调用编号")
                 jobs = []
@@ -270,10 +272,10 @@ def native_action(
                         )
                         if verify:
                             verify(name, args)
-                        jobs.append({"id": call["id"], "args": args})
+                        jobs.append({"id": call["id"], "args": args, **({"tool":name} if mixed else {})})
                     except (KeyError, TypeError, ValueError) as exc:
                         jobs.append({"id": call["id"], "error": str(exc)})
-                batch_name, field = read_batches[next(iter(kinds))]
+                batch_name, field = ("independent_read_batch", "jobs") if mixed else read_batches[next(iter(kinds))]
                 return batch_name, {field: jobs}, msg
             if len(calls) > 1 and split_observation and kinds == {split_observation}:
                 # Read-only image fields can arrive as separate proposals. Preserve original

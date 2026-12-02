@@ -338,3 +338,36 @@ def test_prepared_media_restored_without_rerender(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "replace", replace)
     assert cached_film(tmp_path, "test", "test", produce).read_bytes() == b"sample"
     assert calls == [1]
+
+
+def test_independent_read_pair_from_glm_dispatch(tmp_path):
+    s = initial(I, SNAP, {"skill": True})
+    s["reference"] = {"speakers": ["a", "b"]}
+    actions = [
+        ("watch_source", {"source": "a", "start": 0, "end": 100}),
+        ("read_skill", {}),
+    ]
+    calls = [
+        {
+            "id": str(n),
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(args)},
+        }
+        for n, (name, args) in enumerate(actions)
+    ]
+    gateway = SimpleNamespace(
+        root=tmp_path,
+        call=lambda *a, **kw: {"choices": [{"message": {"tool_calls": calls}}]},
+    )
+    name, args, _ = native_action(
+        gateway,
+        "trial",
+        "",
+        menu(s, I, {"skill": True}),
+        lambda n, a: read_action(n, a, s, I),
+        batch_reads=("watch_source",),
+        independent_reads=("watch_source", "read_skill"),
+    )
+    result = apply_action(None, s, I, SNAP, name, args)["individual_results"]
+    assert s["watch"]["range"] == [0, 100] and result["0"]["status"] == "queued"
+    assert s["skill"] == result["1"]["skill"]

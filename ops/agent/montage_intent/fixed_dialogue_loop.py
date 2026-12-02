@@ -339,7 +339,7 @@ def model_input(root, s, i, snap):
 
 
 def apply_action(root, s, i, snap, name, args):
-    if name in ("watch_source_batch", "watch_cut_batch"):
+    if name in ("watch_source_batch", "watch_cut_batch", "independent_read_batch"):
         valid_jobs = [job for job in args["jobs"] if "error" not in job]
         result = {
             j["id"]: {"error": j["error"], "status": "rejected"}
@@ -349,8 +349,12 @@ def apply_action(root, s, i, snap, name, args):
         views = []
         for j in valid_jobs:
             a = j["args"]
+            tool = j.get("tool", name.removesuffix("_batch"))
+            if tool not in ("watch_source", "watch_cut"):
+                result[j["id"]] = apply_action(root, s, i, snap, tool, a)
+                continue
             view = {
-                "kind": "source" if name == "watch_source_batch" else "cut",
+                "kind": "source" if tool == "watch_source" else "cut",
                 "range": [a["start"], a["end"]],
             }
             if view["kind"] == "source":
@@ -377,6 +381,7 @@ def apply_action(root, s, i, snap, name, args):
         s["recalled"] = args["index"]
     elif name == "read_skill":
         s["skill"] = {"fixed_dialogue": METHOD, "learned": snap["skills"]}
+        return {"recorded": name, "skill": s["skill"]}
     elif name == "search_pool":
         q = set(terms(args["query"]))
         hits = []
@@ -620,7 +625,11 @@ def run(config, root):
             if intent["state_sha"] != digest(s):
                 raise RuntimeError("操作意图的父状态已变更")
             name, args = intent["tool"], intent["args"]
-            if name not in ("watch_source_batch", "watch_cut_batch"):
+            if name not in (
+                "watch_source_batch",
+                "watch_cut_batch",
+                "independent_read_batch",
+            ):
                 verify(name, args)
         else:
             prompt, media = model_input(root, s, i, snap)
@@ -641,6 +650,13 @@ def run(config, root):
                     ),
                     start_attempt=resume.get("attempt", 0),
                     batch_reads=("watch_source", "watch_cut"),
+                    independent_reads=(
+                        "watch_source",
+                        "watch_cut",
+                        "read_skill",
+                        "search_pool",
+                        "recall_evidence",
+                    ),
                     text_only_repairs=True,
                     grow_truncated_output=True,
                     rejected_hint=lambda m: (
