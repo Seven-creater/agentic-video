@@ -122,6 +122,31 @@ def test_role_changes_and_review_inputs():
         read_action("correct_cast", bind, s, I)
 
 
+def test_action_hint_counts_current_step_and_one_continuous_review():
+    s = state()
+    s.update(reference={"speakers": ["x", "y"]}, events=[{"result": {}}] * 20)
+    s["pending"] = [[1, 9], [28, 47]]
+
+    def context(limit=None):
+        prompt, _ = model_input(None, s, I, SNAP, limit)
+        return json.loads(prompt.split("\n", 1)[1])
+
+    plain = context()
+    visible = context(22)
+    hint = visible.pop("action_budget")
+    assert visible == plain
+    assert hint["remaining_steps_including_now"] == 2
+    assert hint["min_steps_if_current_cut_is_usable"] == 3
+    assert hint["review_span_for_one_watch"] == [1, 47]
+    with pytest.raises(Rejected):
+        read_action("stop", {"status": "completed"}, s, I)
+
+    s["pending"] = []
+    s["review"] = [{"revision": 1, "range": [0, 50], "quality": "usable", "findings": []}]
+    assert context(22)["action_budget"]["min_steps_if_current_cut_is_usable"] == 1
+    read_action("stop", {"status": "completed"}, s, I)
+
+
 def test_patch_rejected_first_draft_without_resending_video(tmp_path):
     s = state()
     s["cuts"] = []

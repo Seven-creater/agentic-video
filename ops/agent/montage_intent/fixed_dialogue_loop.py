@@ -300,7 +300,7 @@ def menu(s, inputs, options):
     return tools
 
 
-def model_input(root, s, i, snap):
+def model_input(root, s, i, snap, action_limit=None):
     watch = s["watch"]
     if not s["reference"]:
         ref = excerpt(root, Path(i["reference"]), i["reference_sha"], 0, i["total"])
@@ -412,6 +412,23 @@ def model_input(root, s, i, snap):
         "read_errors_since_last_decision": errors_for_next_decision(s["events"]),
         "verified_source_memory": snap["facts"],
     }
+    if action_limit is not None:
+        budget = {
+            "remaining_steps_including_now": action_limit - len(s["events"]),
+            "action_costs": "选一次连续看片范围和登记观察各用1步，提交stop用1步。改剪另用1步，并重新打开改动及相邻对白的复看范围。",
+        }
+        if s["cuts"]:
+            pending = current["pending_av_review"]
+            needs_review = bool(pending or not current["review"])
+            budget["min_steps_if_current_cut_is_usable"] = 3 if needs_review else 1
+            if needs_review:
+                budget["review_span_for_one_watch"] = (
+                    [pending[0][0], pending[-1][1]] if pending else [0, i["total"]]
+                )
+                budget["estimate_basis"] = (
+                    "一次连续带声复看覆盖待核区间，登记后无新问题，再提交完成。分段各自登记或继续返修会增加步数。"
+                )
+        current["action_budget"] = budget
     return (
         "你是唯一导演，用授权素材复刻原参考的完整对白。声音、台词、问答顺序和总长固定，剪画面以适配原音。"
         "自行决定演员和每一刀，优先让说者可辨。素材有限，可复用稳定讲话镜头、用听者作短反应；避免明显动作重播。"
@@ -768,6 +785,12 @@ def _run(config, root, cursor, reserve):
             ("max_tokens", 155000),
         )
     }
+    show_action_budget = cfg.get("show_action_budget", False)
+    if not isinstance(show_action_budget, bool):
+        raise ValueError("show_action_budget 必须为布尔值")  # noqa: TRY004 - invalid config value recorded by run()
+    if show_action_budget:
+        # Preserve the signed options for existing runs when the hint is off.
+        opts["show_action_budget"] = True
     if min(opts["max_actions"], opts["max_requests"], opts["max_tokens"]) < 1:
         raise ValueError("运行预算必须为正数")
     snap = frozen_experience(root, i, cfg)
@@ -821,7 +844,9 @@ def _run(config, root, cursor, reserve):
                 verify(name, args)
         else:
             cursor["phase"] = "prepare_observation"
-            prompt, media = model_input(root, s, i, snap)
+            prompt, media = model_input(
+                root, s, i, snap, opts["max_actions"] if show_action_budget else None
+            )
             cursor["phase"] = "model_request"
             try:
                 resume = interrupted_action(root, key) or {}
