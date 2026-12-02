@@ -10,7 +10,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      - run: python -m pip install -e '.[library,test]'
+      - run: python -m pip install -e '.[library,dialogue,test]'
       - run: python -m pytest -q tests/test_hot_batch.py tests/test_visual_library.py tests/test_server_cli.py tests/test_server_jobs.py
+      - name: Install media tools for the dialogue smoke test
+        run: command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: Verify the production loop, model receipts and frozen evaluation
+        run: python -m pytest -q tests/agent/test_layered_release.py tests/agent/test_cue_edit_delivery.py tests/agent/test_text_cast_search.py tests/agent/test_harness_recovery.py
+      - run: omni-video-agent produce --help
       - run: python -m pip wheel . --no-deps --wheel-dir dist
       - run: python scripts/check_installation.py

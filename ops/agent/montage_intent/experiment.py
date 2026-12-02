@@ -9,9 +9,7 @@ from action_io import run_lock
 from request_budget import BudgetExceeded
 from omni_story.agent.tool_contract import parse_call, call_receipts
 
-DECISIONS=6
-VISUAL_READS=4
-TOKEN_CAP=60000
+from omni_story.app.application.agents.dialogue_editor import DECISIONS, VISUAL_READS, TOKEN_CAP
 # Conservative shared reservation for the bounded catalog, two optional 1120px boards and reply.
 RESERVE=18000
 TARGETS={'show':'热心展示','doubt':'买方起疑'}
