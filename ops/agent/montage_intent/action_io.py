@@ -172,6 +172,16 @@ def native_action(
         edit = next(
             (s for s in schemas if s["function"]["name"] == "submit_timeline"), None
         )
+        assembly = next((s for s in schemas if s["function"]["name"] == "assemble"), None)
+        if assembly and draft is not None:
+            row = assembly["function"]["parameters"]["properties"]["cuts"]["items"]
+            fields = row["properties"]
+            offered.append(fn("patch_submission", "只更正未提交首剪的指定行，其余刀沿用原草稿。row从1起。", {
+                "revision": {"type":"integer","const":revision},
+                "changes": {"type":"array","minItems":1,"items":{
+                    "type":"object","properties":{"row":{"type":"integer","minimum":1},**fields},
+                    "required":["row"],"minProperties":2,"additionalProperties":False}}
+            }))
         if draft is not None and edit:
             cuts = edit["function"]["parameters"]["properties"]["cuts"]
             changes = {
@@ -314,6 +324,16 @@ def native_action(
                     verify(name, args)
                 return name, args, msg
             name, args = parse_call(choice, offered)
+            if name == "patch_submission":
+                updated = deepcopy(draft)
+                touched = set()
+                for change in args["changes"]:
+                    n = change["row"]
+                    if n > len(updated["cuts"]) or n in touched:
+                        raise ValueError("stale_draft: invalid or duplicate row")
+                    updated["cuts"][n-1].update({k:v for k,v in change.items() if k!="row"})
+                    touched.add(n)
+                name, args = "assemble", updated
             if name == "set_source_start":
                 if args["revision"] != revision:
                     raise ValueError(f"stale_draft 当前版本 {revision}")
@@ -348,7 +368,7 @@ def native_action(
             if name == "amend_draft":
                 args = revise_cuts(draft, args, revision)
                 name = "submit_timeline"
-            if name == "submit_timeline":
+            if name in ("submit_timeline","assemble"):
                 draft = deepcopy(args)
                 revision += 1
             if verify:
@@ -357,6 +377,7 @@ def native_action(
         except (ValueError, KeyError, TypeError, AssertionError) as error:
             retry_without_media = text_only_repairs and (
                 isinstance(error, (Rejected, json.JSONDecodeError)) or str(error).startswith(("stale_draft", "not_offered:"))
+                or (str(error).startswith("expected_one_call:") and bool(msg.get("tool_calls")))
             )
             receipt = {
                 "executed": False,
