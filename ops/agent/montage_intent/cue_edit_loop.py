@@ -37,6 +37,8 @@ def execute_dialogue(root, gateway, group, target, dialogue):
         final = folder / "final.json"
         if final.exists():
             return read(final)
+        if (root / "frozen.json").exists():
+            raise ValueError("frozen run missing its final receipt")
         clock = read(root / "input/clock.json")
         check_clock(root / "input/line.m4a", clock)
         sources = read(root / "input/sources.json")
@@ -184,7 +186,7 @@ def execute_dialogue(root, gateway, group, target, dialogue):
             if (
                 len(calls) > 1
                 and not edit_then_stop
-                and any(name != "inspect_source" for name in names)
+                and any(name not in {"inspect_source", "watch_cues"} for name in names)
             ):
                 message_error = (
                     "同一轮只可批量读取。修改或结束时请单独提交，以免写入顺序歧义。"
@@ -200,13 +202,29 @@ def execute_dialogue(root, gateway, group, target, dialogue):
                         )
                     single = {**choice, "message": {**msg, "tool_calls": [c]}}
                     name, args = parse_call(single, tools)
+                    pending = state["pending_evidence"]
+                    if name in {"inspect_source", "watch_cues"} and len(pending) >= min(
+                        free, 2
+                    ):
+                        result = {
+                            "status": "deferred",
+                            "reason": "本次可发送的媒体区间已满；已返回同轮其他有效结果",
+                        }
+                        items[c["id"]] = result
+                        event["actions"].append(
+                            {"name": name, "args": args, "result": result}
+                        )
+                        continue
                     if name == "inspect_source":
                         k, lo, hi = args["source"], args["start"], args["end"]
                         if not 0 <= lo < hi <= sources[k]["frames"]:
                             raise ValueError(
                                 f"{k} 需要 0 <= start < end <= {sources[k]['frames']}"
                             )
-                        if len(state["attachments"]) >= source_slots:
+                        if (
+                            sum(ev["kind"] == "source" for ev in pending)
+                            >= source_slots
+                        ):
                             result = {
                                 "status": "deferred",
                                 "reason": "本轮最多两个媒体区间，保留一次成片复看额度",
@@ -309,11 +327,11 @@ def execute_dialogue(root, gateway, group, target, dialogue):
                             )
                         movie = folder / f"v{state['revision']}" / "film.mp4"
                         view, result = review_media(
-                            movie, lines, ids, folder / f"watch-{n}"
+                            movie, lines, ids, folder / f"watch-{n}-{index}"
                         )
                         result.update(kind="review", version=state["revision"])
-                        state["attachments"] = [str(view)]
-                        state["pending_evidence"] = [result]
+                        state["attachments"].append(str(view))
+                        state["pending_evidence"].append(result)
                     elif name == "finish":
                         if any(not 1 <= i <= len(lines) for i in args["issues"]):
                             raise ValueError("疑问句号超出对白范围")
