@@ -2,7 +2,10 @@
 
 import argparse
 import math
+import os
 import shutil
+import subprocess
+import sys
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -16,6 +19,11 @@ from action_io import (
     run_lock,
 )
 from fixed_dialogue_media import digest, excerpt, load_inputs, render
+from fixed_dialogue_receipts import (
+    accepted_attempt,
+    errors_for_next_decision,
+    read_outcomes,
+)
 from fixed_dialogue_timeline import (
     FRAME,
     POS,
@@ -28,6 +36,7 @@ from fixed_dialogue_timeline import (
     from_audio_anchors,
     mapping,
     obj,
+    scopes,
     subtract,
     timeline_tools,
 )
@@ -146,6 +155,18 @@ def review_frames(rows, a, b):
     return findings
 
 
+def pending_review(state):
+    # Earlier versions could accept a usable verdict with open defects.
+    legacy = []
+    for review in state["review"]:
+        if review["revision"] != state["revision"] or "range" not in review:
+            continue
+        legacy = subtract(legacy, *review["range"])
+        if review["quality"] == "usable":
+            legacy.extend([f["start"], f["end"]] for f in review["findings"])
+    return scopes(state["pending"] + legacy)
+
+
 def read_action(name, value, s, inputs):
     total = inputs["total"]
     if name == "identify_reference" and len(value["speakers"]) != len(inputs["lines"]):
@@ -197,6 +218,11 @@ def read_action(name, value, s, inputs):
     if name == "record_review":
         a, b = s["watch"]["range"]
         review_frames(value["findings"], a, b)
+        if value["quality"] == "usable" and value["findings"]:
+            fail(
+                ["findings"],
+                "需修区间与可交付结论冲突。若保留这些问题，请选 needs_work 或 uncertain；可接受的观察写在 heard_and_seen。",
+            )
         if value["quality"] != "usable" and not value["findings"]:
             fail(["findings"], "请定位阻碍交付的成片区间")
     if (
@@ -204,13 +230,13 @@ def read_action(name, value, s, inputs):
         and value["status"] == "completed"
         and (
             not s["cuts"]
-            or s["pending"]
+            or pending_review(s)
             or not any(r["revision"] == s["revision"] for r in s["review"])
         )
     ):
         fail(
             ["status"],
-            f"当前版尚需带声复看 {s['pending']}；能改则改，达不到可提交incomplete",
+            f"当前版尚需带声复看 {pending_review(s)}；能改则改，达不到可提交incomplete",
         )
 
 
@@ -377,11 +403,12 @@ def model_input(root, s, i, snap):
         "revision": s["revision"],
         "cuts": s["cuts"],
         "actual_line_frames": mapping(s["cuts"], i["lines"]) if s["cuts"] else [],
-        "pending_av_review": s["pending"],
+        "pending_av_review": pending_review(s),
         "review": [r for r in s["review"] if r["revision"] == s["revision"]],
         "skill": s["skill"],
         "search": s["search"],
         "last_receipt": s["events"][-1]["result"],
+        "read_errors_since_last_decision": errors_for_next_decision(s["events"]),
         "verified_source_memory": snap["facts"],
     }
     return (
@@ -395,14 +422,15 @@ def model_input(root, s, i, snap):
 
 
 def apply_action(root, s, i, snap, name, args):
+    recorded_reads = (s.get("watch") or {}).get("read_calls", [])
     if name in ("watch_source_batch", "watch_cut_batch", "independent_read_batch"):
         valid_jobs = [job for job in args["jobs"] if "error" not in job]
         result = {
-            j["id"]: {"error": j["error"], "status": "rejected"}
+            j["id"]: {**{k: v for k, v in j.items() if k != "id"}, "status": "rejected"}
             for j in args["jobs"]
             if "error" in j
         }
-        views = []
+        views = {}
         for j in valid_jobs:
             a = j["args"]
             tool = j.get("tool", name.removesuffix("_batch"))
@@ -418,10 +446,13 @@ def apply_action(root, s, i, snap, name, args):
             else:
                 view["movie_sha"] = s["movie"]["sha"]
             result[j["id"]] = {"status": "queued", "view": view}
-            if view not in views:
-                views.append(view)
+            identity = digest(view)
+            scheduled = views.setdefault(identity, {**view, "read_calls": []})
+            scheduled["read_calls"].append(
+                {"step": len(s["events"]) + 1, "id": j["id"]}
+            )
         if views:
-            s["watch"], s["queue"] = views[0], views[1:]
+            s["watch"], *s["queue"] = views.values()
         return {"individual_results": result}
     if name == "identify_reference":
         s["reference"] = args
@@ -470,7 +501,12 @@ def apply_action(root, s, i, snap, name, args):
             args = from_audio_anchors(args, i["sources"], i["lines"], i["total"])
             name = "assemble"
         cuts, pending = edit_picture(
-            s, name, args, i["sources"], i["total"], i["lines"]
+            {**s, "pending": pending_review(s)},
+            name,
+            args,
+            i["sources"],
+            i["total"],
+            i["lines"],
         )
         if args.get("validate_only"):
             return {
@@ -494,6 +530,7 @@ def apply_action(root, s, i, snap, name, args):
             "changed": changed,
         }
     elif name == "record_review":
+        read_action(name, args, s, i)
         a, b = s["watch"]["range"]
         args = {**args, "findings": review_frames(args["findings"], a, b)}
         s["review"].append(
@@ -506,15 +543,16 @@ def apply_action(root, s, i, snap, name, args):
         )
         s["pending"] = subtract(s["pending"], a, b)
         if args["quality"] != "usable":
-            from fixed_dialogue_timeline import scopes
-
             s["pending"] = scopes(
                 s["pending"] + [[x["start"], x["end"]] for x in args["findings"]]
             )
         s["watch"] = s["queue"].pop(0) if s.get("queue") else None
     elif name == "stop":
         s.update(stage=args["status"], reason=args["reason"], stop_by="glm")
-    return {"revision": s["revision"], "status": s["stage"], "recorded": name}
+    receipt = {"revision": s["revision"], "status": s["stage"], "recorded": name}
+    if recorded_reads and name in ("record_source", "record_review"):
+        receipt["recorded_reads"] = recorded_reads
+    return receipt
 
 
 def frozen_experience(root, i, cfg):
@@ -558,6 +596,11 @@ def publish_run(root, s, i):
             shutil.copyfile(film, target.with_suffix(".tmp"))
             target.with_suffix(".tmp").replace(target)
         save(root / "逐句源帧.json", mapping(s["cuts"], i["lines"]))
+    write_report(root, s, i)
+    export_source_memory(root, s, i)
+
+
+def write_report(root, s, i):
     receipts = []
     for p in sorted((root / "ledger").glob("*/response*.json")):
         d = read(p)
@@ -577,16 +620,31 @@ def publish_run(root, s, i):
                     for z in resp.get("choices", [])
                     for c in z["message"].get("tool_calls", []) or []
                 ],
-                "rejected": (p.parent / "rejected.json").exists(),
+                "finish_reason": next(
+                    (c.get("finish_reason") for c in resp.get("choices") or []), None
+                ),
+                "reasoning_tokens": (usage.get("completion_tokens_details") or {}).get(
+                    "reasoning_tokens"
+                ),
+                "rejected": bool(resp.get("choices"))
+                and (p.parent / "rejected.json").exists(),
             }
         )
+    reads = read_outcomes(s)
     save(
         root / "运行报告.json",
         {
             "status": s["stage"],
             "reason": s.get("reason"),
             "stop_by": s.get("stop_by"),
-            "seconds": s["closed"] - s["opened"],
+            "seconds": s.get("closed", time.time()) - s["opened"],
+            "failure": s.get("failure"),
+            "read_outcomes": reads,
+            "rejected_read_calls": sum(r["status"] == "rejected" for r in reads),
+            "all_rejected_batches": sum(
+                e["tool"].endswith("_batch") and e["accepted_count"] == 0
+                for e in s["events"]
+            ),
             "model_requests": len(receipts),
             "tokens": sum(r["tokens"] or 0 for r in receipts),
             "unknown_usage": sum(r["tokens"] is None for r in receipts),
@@ -596,10 +654,13 @@ def publish_run(root, s, i):
             "receipts": receipts,
             "actions": s["events"],
             "revision": s["revision"],
-            "audio": i["audio_hash"],
+            "audio": i.get("audio_hash"),
             "movie": s["movie"],
         },
     )
+
+
+def export_source_memory(root, s, i):
     # Stable source facts may be reused by a future task; role casting is never exported.
     rows = []
     for obs in s["observations"]:
@@ -635,6 +696,65 @@ def publish_run(root, s, i):
 
 
 def run(config, root):
+    cursor = {"phase": "input", "step": None}
+    reserve = root / ".failure-reserve"
+    try:
+        _run(config, root, cursor, reserve)
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
+        # A failed render can fill this filesystem. Release actual allocated bytes before journaling.
+        reserve.unlink(missing_ok=True)
+        if "state" not in cursor:
+            # Record launch failures separately so a wrong input cannot replace a frozen run.
+            save(
+                root / "launch-error.json",
+                {
+                    "phase": cursor["phase"],
+                    "type": type(error).__name__,
+                    "error": str(error),
+                },
+            )
+            raise
+        saved = read(root / "state.json")
+        previous = saved.get("failure") or {}
+        stage = previous.get("resume_stage", saved["stage"])
+        unknown = "provider_unknown" in str(error)
+        detail = getattr(error, "stderr", None) or ""
+        if isinstance(detail, bytes):
+            detail = detail.decode(errors="replace")
+        failure = {
+            "phase": cursor["phase"],
+            "step": cursor["step"],
+            "tool": cursor.get("tool"),
+            "call_ids": cursor.get("call_ids", []),
+            "error": str(error)[:600],
+            "stderr_tail": detail[-800:],
+            "type": type(error).__name__,
+            "errno": getattr(error, "errno", None),
+            "revision": saved["revision"],
+            "resume_stage": stage,
+            "time": time.time(),
+            "resume": "reconcile_same_request"
+            if unknown
+            else "restart_from_saved_checkpoint",
+        }
+        status = "needs_reconcile" if unknown else "blocked"
+        folder = root / "failures"
+        try:
+            save(folder / f"{time.time_ns()}.json", failure)
+            saved.update(stage=status, failure=failure)
+            save(root / "state.json", saved)
+            write_report(root, saved, cursor["inputs"])
+        except (OSError, ValueError, KeyError) as diagnostic_error:
+            print(
+                f"Unable to persist run failure: {diagnostic_error}; original: {failure}",
+                file=sys.stderr,
+            )
+        raise
+    else:
+        reserve.unlink(missing_ok=True)
+
+
+def _run(config, root, cursor, reserve):
     cfg = read(config)
     i = load_inputs(config, root)
     opts = {
@@ -659,12 +779,22 @@ def run(config, root):
     else:
         s = fresh
         save(state_path, s)
+    recovering = bool(s.get("failure")) and s["stage"] in ("blocked", "needs_reconcile")
+    if recovering:
+        s["stage"] = s.pop("failure")["resume_stage"]
+    cursor.update(state=True, inputs=i)
+    if s["stage"] == "active" and not reserve.exists():
+        with reserve.open("wb") as f:
+            f.write(bytes(256 * 1024))
+            f.flush()
+            os.fsync(f.fileno())
     g = Gateway(root)
     g.set_budget("act-", opts["max_requests"], opts["max_tokens"])
     while s["stage"] == "active" and len(s["events"]) < opts["max_actions"]:
         step = len(s["events"]) + 1
         key = f"act-{step:02}"
         folder = root / "operations" / key
+        cursor.update(step=step, phase="decision", tool=None, call_ids=[])
         schemas = menu(s, i, opts)
 
         def verify(name, args, current=s):
@@ -689,7 +819,9 @@ def run(config, root):
             ):
                 verify(name, args)
         else:
+            cursor["phase"] = "prepare_observation"
             prompt, media = model_input(root, s, i, snap)
+            cursor["phase"] = "model_request"
             try:
                 resume = interrupted_action(root, key) or {}
                 name, args, msg = native_action(
@@ -729,13 +861,15 @@ def run(config, root):
                     stop_by="harness",
                 )
                 break
+            attempt = accepted_attempt(root, key, msg["tool_calls"][0]["id"])
             intent = {
                 "tool": name,
                 "args": args,
                 "state_sha": digest(s),
                 "origin": "glm",
                 "call_id": msg["tool_calls"][0]["id"],
-                "media_sha": [sha(f) for f in media],
+                "media_sha": attempt["media_sha"],
+                "provider_attempt": attempt,
                 "parent_revision": s["revision"],
                 "calls": [
                     {k: c[k] for k in ("id", "type", "function") if k in c}
@@ -743,8 +877,15 @@ def run(config, root):
                 ],
             }
             save(intent_path, intent)
+        cursor.update(
+            phase="tool_execution",
+            tool=name,
+            call_ids=[c["id"] for c in intent["calls"]],
+        )
         nxt = deepcopy(s)
         result = apply_action(root, nxt, i, snap, name, args)
+        if name in ("watch_source", "watch_cut"):
+            nxt["watch"]["read_calls"] = [{"step": step, "id": intent["call_id"]}]
         event = {
             "step": step,
             "origin": intent["origin"],
@@ -767,6 +908,7 @@ def run(config, root):
             {"tool_calls": intent["calls"], "content": None}, result
         )
         nxt["events"].append(event)
+        cursor["phase"] = "state_commit"
         save(state_path, nxt)
         s = nxt
     if s["stage"] == "active":
@@ -774,6 +916,9 @@ def run(config, root):
     if "closed" not in s:
         s["closed"] = time.time()
         save(state_path, s)
+    elif recovering:
+        save(state_path, s)
+    cursor.update(phase="publish", tool=None, call_ids=[])
     publish_run(root, s, i)
 
 

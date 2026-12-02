@@ -44,6 +44,10 @@ def provider_slot(folder, count):
         time.sleep(0.1)
 
 
+def fits_inline(size):
+    return 4 * ((size + 2) // 3) < 10_000_000
+
+
 def worker():
     from omni_story.agent.recorded_edit import Decisions
     from omni_story.library.question_first import http_post
@@ -152,10 +156,14 @@ def worker():
                     os.environ["DASHSCOPE_API_KEY"] = json.loads(
                         cfg.with_name("credentials.json").read_text()
                     )["DASHSCOPE_API_KEY"]
+                    client = QwenAPI()
+                    if not getattr(client, "temporary_upload", False) and not fits_inline(files[0].stat().st_size):
+                        print("bridge_preflight_failed", file=sys.stderr)
+                        raise SystemExit(78)
                     with sent.open("x") as f:
                         f.write(signature)
                     answer = json.loads(
-                        QwenAPI().request(
+                        client.request(
                             req["prompt"],
                             media=files[0],
                             fps=8,
@@ -285,6 +293,18 @@ class Gateway:
         with ExitStack() as stack:
             lock = stack.enter_context((folder / "request.lock").open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if engine == "qwen" and (
+                not (folder / "request.json").exists()
+                or ((folder / "not-sent.json").exists() and not (folder / "response.json").exists())
+            ):
+                size = Path(media[0]).stat().st_size
+                if not fits_inline(size):
+                    from media_tools import save
+                    save(folder / "not-sent.json", {
+                        "key": self.namespace + "-" + key, "sent": False,
+                        "reason": "inline_video_exceeds_existing_10mb_contract", "bytes": size,
+                    })
+                    raise MediaInputRejected("inline_video_exceeds_existing_10mb_contract before dispatch")
             return self._send(key, engine, prompt, media, tools, limit, history)
 
     def upload_media(self, file, name, folder):
@@ -365,6 +385,7 @@ class Gateway:
                     )
                     if b
                 ]
+                unsent = folder / ("not-sent" + suffix + ".json")
                 if accounts:
                     # Text byte bound and a conservative media allowance; unresolved attempts keep the reservation.
                     from media_tools import inspect
@@ -392,7 +413,6 @@ class Gateway:
                     )
                     from request_budget import BudgetExceeded
 
-                    unsent = folder / ("not-sent" + suffix + ".json")
                     try:
                         reserved = []
                         for account in accounts:
@@ -421,7 +441,7 @@ class Gateway:
                             )
 
                         raise
-                    unsent.unlink(missing_ok=True)
+                unsent.unlink(missing_ok=True)
                 with self.slots:
                     import shlex
 

@@ -23,14 +23,14 @@ def save(path, value):
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
-def ff(*arguments):
-    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', *map(str, arguments)], check=True)
+def ff(*arguments, timeout=None):
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', *map(str, arguments)], check=True, timeout=timeout, stderr=subprocess.PIPE if timeout else None)
 
-def inspect(path):
-    return json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(path)]))['streams']
+def inspect(path, *, timeout=None):
+    return json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(path)], timeout=timeout))['streams']
 
-def audio_hash(path):
-    return subprocess.check_output(['ffmpeg','-v','error','-i',str(path),'-map','0:a:0','-c','copy','-f','hash','-hash','sha256','-']).decode().strip()
+def audio_hash(path, *, timeout=None):
+    return subprocess.check_output(['ffmpeg','-v','error','-i',str(path),'-map','0:a:0','-c','copy','-f','hash','-hash','sha256','-'], timeout=timeout).decode().strip()
 
 def prepare(root, pool, observations, stems, clock):
     inputs = root/'input'

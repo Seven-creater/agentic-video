@@ -256,6 +256,8 @@ def native_action(
         name = None
         try:
             calls = msg.get("tool_calls") or []
+            if choice.get("finish_reason") == "length":
+                raise ValueError("output_truncated: 工具输出被截断，未执行")
             kinds = {c["function"]["name"] for c in calls}
             read_batches = {tool: (tool + "_batch", "jobs") for tool in batch_reads}
             if batch_inspections:
@@ -279,7 +281,14 @@ def native_action(
                             verify(name, args)
                         jobs.append({"id": call["id"], "args": args, **({"tool":name} if mixed else {})})
                     except (KeyError, TypeError, ValueError) as exc:
-                        jobs.append({"id": call["id"], "error": str(exc)})
+                        job = {"id": call["id"], "error": str(exc)}
+                        if batch_reads or independent_reads:
+                            raw = call["function"].get("arguments")
+                            job.update(
+                                tool=call["function"]["name"],
+                                arguments=(raw if isinstance(raw, str) else compact(raw))[:600],
+                            )
+                        jobs.append(job)
                 batch_name, field = ("independent_read_batch", "jobs") if mixed else read_batches[next(iter(kinds))]
                 return batch_name, {field: jobs}, msg
             if len(calls) > 1 and split_observation and kinds == {split_observation}:
@@ -400,7 +409,15 @@ def native_action(
                 "draft": draft,
                 "finish_reason": choice.get("finish_reason"),
             }
-            if rejected_hint:
+            if grow_truncated_output and choice.get("finish_reason") == "length":
+                usage = answer.get("usage", {})
+                receipt.update(
+                    failure_kind="generation_truncated",
+                    proposed_calls=len(msg.get("tool_calls") or []),
+                    completion_tokens=usage.get("completion_tokens"),
+                    reasoning_tokens=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
+                )
+            if rejected_hint and (not grow_truncated_output or str(error).startswith("expected_one_call:")):
                 hint = rejected_hint(msg)
                 if hint:
                     receipt["prerequisite"] = hint

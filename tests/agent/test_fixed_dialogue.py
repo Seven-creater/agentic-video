@@ -230,6 +230,22 @@ def test_crash_between_effect_and_commit_resumes_without_second_dispatch(
         )
         verify(name, payload)
         actions.append(name)
+        save(tmp_path / "ledger" / key / "request.json", {"key": key, "media": []})
+        save(
+            tmp_path / "ledger" / key / "response.json",
+            {
+                "response": {
+                    "id": key,
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [{"id": key, "function": {"name": name}}]
+                            }
+                        }
+                    ],
+                }
+            },
+        )
         return (
             name,
             payload,
@@ -479,3 +495,293 @@ def test_review_seconds_become_frames_with_local_offset():
     assert review_frames([row], 30, 945)[0]["end"] == 660
     with pytest.raises(Rejected):
         review_frames([row], 300, 315)
+
+
+def test_batch_errors_reach_free_decision_and_outcomes_include_every_read():
+    from fixed_dialogue_receipts import read_outcomes
+
+    s = state()
+    s.update(reference={"speakers": ["A", "B"]}, events=[])
+    batch = {
+        "jobs": [
+            {
+                "id": "bad",
+                "tool": "watch_source",
+                "arguments": "out of bounds",
+                "error": "outside",
+            },
+            {"id": "one", "args": {"start": 0, "end": 10, "source": "a"}},
+            {"id": "two", "args": {"start": 0, "end": 10, "source": "a"}},
+        ]
+    }
+    result = apply_action(None, s, I, SNAP, "watch_source_batch", batch)
+    s["events"].append({"step": 1, "tool": "watch_source_batch", "result": result})
+    assert [x["status"] for x in read_outcomes(s)] == ["rejected", "queued", "queued"]
+    observation = apply_action(
+        None, s, I, SNAP, "record_source", {"windows": [], "scene": "grass"}
+    )
+    s["events"].append({"step": 2, "tool": "record_source", "result": observation})
+    prompt, _ = model_input(None, s, I, SNAP)
+    assert (
+        json.loads(prompt.split("\n", 1)[1])["read_errors_since_last_decision"]["bad"][
+            "error"
+        ]
+        == "outside"
+    )
+    assert [x["status"] for x in read_outcomes(s)] == [
+        "rejected",
+        "evidence_recorded",
+        "evidence_recorded",
+    ]
+
+
+def test_all_rejected_batch_counts_each_read_and_leaves_no_pending_media(tmp_path):
+    from fixed_dialogue_loop import write_report
+    from media_tools import read
+
+    s = state()
+    s["reference"] = {"speakers": ["x", "y"]}
+    calls = [
+        {"id": str(n), "function": {"name": "watch_source", "arguments": raw}}
+        for n, raw in enumerate([None, '{"source":"a","start":0,"end":200}'])
+    ]
+    g = SimpleNamespace(
+        root=tmp_path,
+        call=lambda *a, **kw: {
+            "choices": [
+                {"message": {"tool_calls": calls}, "finish_reason": "tool_calls"}
+            ]
+        },
+    )
+    name, args, _ = native_action(
+        g,
+        "act-01",
+        "",
+        menu(s, I, {"skill": True}),
+        lambda fn, value: read_action(fn, value, s, I),
+        batch_reads=("watch_source",),
+    )
+    result = apply_action(tmp_path, s, I, SNAP, name, args)
+    assert s["watch"] is None
+    assert all(v["status"] == "rejected" for v in result["individual_results"].values())
+    s["events"].append(
+        dict(step=1, tool=name, result=result, accepted_count=0, origin="glm")
+    )
+    write_report(tmp_path, s, I)
+    report = read(tmp_path / "运行报告.json")
+    assert report["rejected_read_calls"] == 2 and report["all_rejected_batches"] == 1
+    assert report["committed_tools"] == 0
+
+
+def test_conflicting_review_and_legacy_pending_survive_until_rechecked():
+    from fixed_dialogue_loop import pending_review
+
+    s = state()
+    s["watch"] = {"kind": "cut", "range": [0, 50], "movie_sha": "film"}
+    issue = {"detail": "wrong cut", "start_s": 0.8, "end_s": 1}
+    value = {"quality": "usable", "findings": [issue], "heard_and_seen": "test"}
+    with pytest.raises(Rejected):
+        read_action("record_review", value, s, I)
+    with pytest.raises(Rejected):
+        apply_action(None, s, I, SNAP, "record_review", value)
+    s["pending"] = []
+    s["review"] = [
+        {
+            "range": [0, 50],
+            "quality": "usable",
+            "revision": 1,
+            "findings": [{"start": 24, "end": 30}],
+        }
+    ]
+    assert pending_review(s) == [[24, 30]]
+    with pytest.raises(Rejected):
+        read_action("stop", {"status": "completed"}, s, I)
+    apply_action(None, s, I, SNAP, "record_review", {**value, "findings": []})
+    read_action("stop", {"status": "completed"}, s, I)
+
+
+def test_accepted_attempt_uses_actual_media_on_text_only_retry(tmp_path):
+    from fixed_dialogue_receipts import accepted_attempt
+    from media_tools import save
+
+    for attempt, media in [("act-03", ["hash.mp4"]), ("act-03-fix1", [])]:
+        folder = tmp_path / "ledger" / attempt
+        save(folder / "request.json", {"key": attempt, "media": media})
+        save(
+            folder / "response.json",
+            {
+                "response": {
+                    "id": "provider-" + attempt,
+                    "choices": [{"message": {"tool_calls": [{"id": "reused-id"}]}}],
+                }
+            },
+        )
+    save(tmp_path / "ledger/act-03/rejected.json", {"error": "range"})
+    receipt = accepted_attempt(tmp_path, "act-03", "reused-id")
+    assert receipt["media_sha"] == [] and receipt["earlier_attempts"][0][
+        "media_sha"
+    ] == ["hash"]
+    assert receipt["provider_response_id"] == "provider-act-03-fix1"
+
+
+def test_oversize_blind_preflight_no_budget_or_unknown_overwrite(tmp_path, monkeypatch):
+    from media_tools import read, save
+    from model_request import Gateway, MediaInputRejected
+
+    for key in ("MONTAGE_SSH", "MONTAGE_SYNC", "MONTAGE_HOST", "MONTAGE_REMOTE_DIR"):
+        monkeypatch.setenv(key, "offline")
+    g = Gateway(tmp_path)
+    g.set_budget("blind-", 2, 40000)
+    clip = tmp_path / "big.mp4"
+    with clip.open("wb") as f:
+        f.truncate(7_500_000)
+    calls = []
+    monkeypatch.setattr(g, "_send", lambda *a: calls.append(a))
+    with pytest.raises(MediaInputRejected):
+        g.call("blind-a", "qwen", "", [clip])
+    assert not calls and g.budgets["blind-"].snapshot()["remaining_requests"] == 2
+    assert read(tmp_path / "ledger/blind-a/not-sent.json")["sent"] is False
+    save(tmp_path / "ledger/blind-a/request.json", {"key": "old-unsent"})
+    with pytest.raises(MediaInputRejected):
+        g.call("blind-a", "qwen", "", [clip])
+    assert not calls
+    save(tmp_path / "ledger/blind-b/request.json", {"key": "existing"})
+    g.call("blind-b", "qwen", "", [clip])
+    assert len(calls) == 1 and not (tmp_path / "ledger/blind-b/not-sent.json").exists()
+
+
+@pytest.mark.parametrize("stage", ["blocked", "needs_reconcile", "completed"])
+def test_judge_requires_matching_frozen_report(tmp_path, stage):
+    from fixed_dialogue_audit import audit
+    from media_tools import save
+
+    save(
+        tmp_path / "state.json",
+        dict(stage=stage, closed=1, movie={"sha": "v2"}, revision=2),
+    )
+    save(
+        tmp_path / "运行报告.json",
+        dict(status="completed", movie={"sha": "v1"}, revision=1),
+    )
+    with pytest.raises(ValueError, match="冻结"):
+        audit(tmp_path, True)
+    assert not (tmp_path / "冻结后盲评").exists()
+
+
+def test_render_failure_resumes_saved_intent_and_keeps_both_failure_receipts(
+    tmp_path, monkeypatch
+):
+    import subprocess
+
+    import fixed_dialogue_loop as loop
+    from fixed_dialogue_media import digest
+    from media_tools import read, save
+
+    cfg = tmp_path / "config.json"
+    opts = dict(
+        max_actions=1, max_requests=28, max_tokens=155000, skill=True, memory=True
+    )
+    save(cfg, opts)
+    s = initial(I, SNAP, opts)
+    s.update(reference={"speakers": ["x", "y"]}, cast={"x": "one", "y": "two"})
+    save(tmp_path / "state.json", s)
+    args = {"cuts": [{"source": "a", "start": 0, "end": 50}]}
+    call = {
+        "id": "one",
+        "type": "function",
+        "function": {"name": "assemble", "arguments": json.dumps(args)},
+    }
+    save(
+        tmp_path / "operations/act-01/intent.json",
+        dict(
+            state_sha=digest(s),
+            tool="assemble",
+            args=args,
+            calls=[call],
+            call_id="one",
+            origin="glm",
+        ),
+    )
+    monkeypatch.setattr(loop, "load_inputs", lambda *args: I)
+    monkeypatch.setattr(loop, "frozen_experience", lambda *args: SNAP)
+    monkeypatch.setattr(
+        loop, "Gateway", lambda *args: SimpleNamespace(set_budget=lambda *a: None)
+    )
+    monkeypatch.setattr(
+        loop, "native_action", lambda *a, **kw: pytest.fail("duplicate model request")
+    )
+    monkeypatch.setattr(
+        loop,
+        "publish_run",
+        lambda root, state, inputs: loop.write_report(root, state, inputs),
+    )
+    outcomes = iter(
+        [OSError(28, "injected ENOSPC"), subprocess.TimeoutExpired("ffmpeg", 180), None]
+    )
+
+    def render(root, inputs, cuts):
+        error = next(outcomes)
+        if error:
+            raise error
+        path = root / "test.mp4"
+        path.write_bytes(b"test")
+        return path
+
+    monkeypatch.setattr(loop, "render", render)
+    for failure in (OSError, subprocess.TimeoutExpired):
+        with pytest.raises(failure):
+            loop.run(cfg, tmp_path)
+        report = read(tmp_path / "运行报告.json")
+        assert report["status"] == "blocked" and report["failure"]["call_ids"] == [
+            "one"
+        ]
+        assert (
+            report["failure"]["phase"] == "tool_execution" and report["revision"] == 0
+        )
+    loop.run(cfg, tmp_path)
+    recovered = read(tmp_path / "state.json")
+    assert recovered["revision"] == 1 and len(recovered["events"]) == 1
+    assert recovered["stage"] == "budget_exhausted" and "failure" not in recovered
+    assert len(list((tmp_path / "failures").glob("*.json"))) == 2
+
+
+def test_truncated_parallel_reads_cannot_queue_partial_results(tmp_path):
+    from action_io import UnresolvedDraft
+    from media_tools import read
+
+    s = state()
+    s["reference"] = {"speakers": ["x", "y"]}
+    calls = [
+        {
+            "id": str(n),
+            "function": {
+                "name": "watch_source",
+                "arguments": '{"source":"a","start":0,"end":2}',
+            },
+        }
+        for n in range(2)
+    ]
+    response = {
+        "choices": [{"finish_reason": "length", "message": {"tool_calls": calls}}],
+        "usage": {
+            "completion_tokens": 32,
+            "completion_tokens_details": {"reasoning_tokens": 31},
+        },
+    }
+    g = SimpleNamespace(root=tmp_path, call=lambda *a, **kw: response)
+    with pytest.raises(UnresolvedDraft):
+        native_action(
+            g,
+            "act-01",
+            "",
+            menu(s, I, {"skill": True}),
+            attempts=1,
+            batch_reads=("watch_source",),
+            grow_truncated_output=True,
+        )
+    rec = read(tmp_path / "ledger/act-01/rejected.json")
+    assert (
+        not rec["executed"]
+        and rec["failure_kind"] == "generation_truncated"
+        and rec["reasoning_tokens"] == 31
+    )

@@ -9,7 +9,7 @@ import numpy as np
 from fixed_dialogue_media import cached_film, digest, video
 from fixed_dialogue_timeline import mapping
 from media_tools import audio_hash, ff, inspect, read, save, sha
-from model_request import Gateway
+from model_request import Gateway, fits_inline
 
 from omni_story.agent.tool_contract import parse_record
 
@@ -52,14 +52,10 @@ def check_pixels(sources, film, cuts):
     return errors
 
 
-def fits_inline(size):
-    return 4 * ((size + 2) // 3) < 10_000_000
-
-
 def blind_media(root, film):
     if fits_inline(film.stat().st_size):
         return film
-    audio = audio_hash(film)
+    audio = audio_hash(film, timeout=120)
     frames = int(video(film)["nb_frames"])
     for width, crf in [(640, 25), (480, 30)]:
         key = digest(["blind-av", sha(film), width, crf])
@@ -87,8 +83,12 @@ def blind_media(root, film):
                 "-movflags",
                 "+faststart",
                 target,
+                timeout=max(120, frames / 30 * 10),
             )
-            if int(video(target)["nb_frames"]) != frames or audio_hash(target) != audio:
+            if (
+                int(video(target)["nb_frames"]) != frames
+                or audio_hash(target, timeout=120) != audio
+            ):
                 raise ValueError("评测附件的帧数或原声发生改变")
 
         proxy = cached_film(root, "review-" + key, key, produce)
@@ -99,9 +99,20 @@ def blind_media(root, film):
 
 def audit(root, blind):
     state = read(root / "state.json")
-    inputs = read(root / "inputs.json")
-    if state["stage"] == "active" or not state["movie"]:
+    if (
+        state["stage"]
+        not in {"completed", "incomplete", "budget_exhausted", "retry_exhausted"}
+        or not state.get("closed")
+        or not state.get("movie")
+    ):
         raise ValueError("须先冻结实际渲染版本")
+    parsed = read(root / "运行报告.json")
+    if (
+        any(parsed.get(k) != state[k] for k in ("revision", "movie"))
+        or parsed["status"] != state["stage"]
+    ):
+        raise ValueError("冻结记录与发布回执不一致")
+    inputs = read(root / "inputs.json")
     film = root / state["movie"]["file"]
     if sha(film) != state["movie"]["sha"]:
         raise ValueError("发布文件与冻结记录不符")
@@ -119,12 +130,11 @@ def audit(root, blind):
             "-",
         ],
         check=True,
+        timeout=max(180, inputs["total"] / 30 * 20),
     )
-    count = int(
-        next(s for s in inspect(film) if s["codec_type"] == "video")["nb_frames"]
-    )
+    count = int(video(film)["nb_frames"])
     spans = mapping(state["cuts"], inputs["lines"])
-    audio = audio_hash(film)
+    audio = audio_hash(film, timeout=120)
     if (
         audio != inputs["audio_hash"]
         or count != inputs["total"]
@@ -139,7 +149,7 @@ def audit(root, blind):
     can_compare = all(
         abs(cap["width"] / cap["height"] - 16 / 9) < 0.002
         for src in inputs["sources"].values()
-        for cap in inspect(Path(src["picture"]))
+        for cap in inspect(Path(src["picture"]), timeout=30)
         if cap["codec_type"] == "video"
     )
     samples = (
@@ -147,7 +157,6 @@ def audit(root, blind):
     )
     if samples and max(x["mean_absolute_rgb_error"] for x in samples) > 3:
         raise ValueError("抽样成片画面与指定源帧差异过大")
-    parsed = read(root / "运行报告.json")
     save(
         root / "独立技术核验.json",
         {

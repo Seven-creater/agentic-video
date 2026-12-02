@@ -15,7 +15,7 @@ def digest(value):
 
 
 def video(path):
-    return next(s for s in inspect(path) if s["codec_type"] == "video")
+    return next(s for s in inspect(path, timeout=30) if s["codec_type"] == "video")
 
 
 def load_inputs(config, root):
@@ -27,7 +27,7 @@ def load_inputs(config, root):
     if (
         clock["fps"] != 30
         or clock["source_sha256"] != sha(reference)
-        or clock["audio_sha256"] != audio_hash(audio)
+        or clock["audio_sha256"] != audio_hash(audio, timeout=120)
     ):
         raise ValueError("参考、固定声轨或分句时钟的指纹不匹配")
     total = clock["total_frames"]
@@ -144,6 +144,7 @@ def excerpt(root, file, identity, a, b, fps=12):
             "-movflags",
             "+faststart",
             out,
+            timeout=max(120, (b - a) / 30 * 10),
         )
 
     return cached_film(root, "watch-" + key, key, produce)
@@ -202,10 +203,11 @@ def render(root, inputs, cuts):
             "-movflags",
             "+faststart",
             out,
+            timeout=max(180, inputs["total"] / 30 * 20),
         )
         if (
             int(video(out)["nb_frames"]) != inputs["total"]
-            or audio_hash(out) != inputs["audio_hash"]
+            or audio_hash(out, timeout=120) != inputs["audio_hash"]
         ):
             raise RuntimeError("渲染的帧数或原始声轨校验失败")
 
