@@ -1,6 +1,7 @@
 """Single-GLM production entry for remaking a reference with its dialogue track locked."""
 
 import argparse
+import math
 import shutil
 import time
 from copy import deepcopy
@@ -55,7 +56,19 @@ CAPTURE = fn(
         "scenes": array(
             obj(place=TEXT, participants=array(TEXT), first_line=POS, last_line=POS)
         ),
-        "turn": TEXT,
+        "story_change": obj(
+            initial_meaning={
+                **TEXT,
+                "minLength": 4,
+                "description": "用一句话说清开头人物表面上在谈什么",
+            },
+            final_meaning={
+                **TEXT,
+                "minLength": 4,
+                "description": "说明最后一句让观众领会什么；情节平稳时写具体落点",
+            },
+            evidence_line=POS,
+        ),
         "speakers": array(TEXT),
     },
 )
@@ -69,13 +82,22 @@ OBSERVE = fn(
 )
 CHECK = fn(
     "record_review",
-    "记录本次实际带声看片：按出现顺序写可辨的问答、动作重复、具体薄弱区间和影响。",
+    "记录实际看片和说者判读。start_s、end_s 都是相对于这段附件开头的秒数，工具负责换算。只给有具体质量问题的区间。",
     {
         "heard_and_seen": TEXT,
+        "audio_evidence": {
+            "type": "string",
+            "enum": ["heard_media", "reference_clock_only", "uncertain"],
+            "description": "当前附件中真正听见内容、只能引用已校验的原声时间线，或无法判定。",
+        },
         "quality": {"type": "string", "enum": ["usable", "needs_work", "uncertain"]},
         "findings": {
             "type": "array",
-            "items": obj(start=FRAME, end=POS, detail=TEXT),
+            "items": obj(
+                start_s={"type": "number", "minimum": 0},
+                end_s={"type": "number", "exclusiveMinimum": 0},
+                detail=TEXT,
+            ),
             "maxItems": 16,
         },
     },
@@ -109,11 +131,28 @@ def initial(inputs, snapshot, options):
     }
 
 
+def review_frames(rows, a, b):
+    findings = []
+    for n, row in enumerate(rows):
+        l, r = row["start_s"], row["end_s"]
+        if not 0 <= l < r or r > (b - a) / 30 + 0.017:
+            fail(
+                ["findings", n],
+                f"这段附件时长{(b - a) / 30:.3f}秒，请按附件从0秒起报。",
+            )
+        start = min(b - 1, a + math.floor(l * 30 + 1e-8))
+        end = min(b, max(start + 1, a + math.ceil(r * 30 - 1e-8)))
+        findings.append({**row, "start": start, "end": end})
+    return findings
+
+
 def read_action(name, value, s, inputs):
     total = inputs["total"]
     if name == "identify_reference" and len(value["speakers"]) != len(inputs["lines"]):
         fail(["speakers"], f"时钟有{len(inputs['lines'])}句，请逐句提供发言者")
     if name == "identify_reference":
+        if not 1 <= value["story_change"]["evidence_line"] <= len(inputs["lines"]):
+            fail(["story_change", "evidence_line"], "请引用实际分句序号")
         next_line = 1
         for n, scene in enumerate(value["scenes"]):
             a, b = scene["first_line"], scene["last_line"]
@@ -157,8 +196,7 @@ def read_action(name, value, s, inputs):
             fail(["range"], f"合法范围 [0,{bound})")
     if name == "record_review":
         a, b = s["watch"]["range"]
-        if any(not a <= r["start"] < r["end"] <= b for r in value["findings"]):
-            fail(["findings"], f"问题必须位于本次成片范围 [{a},{b})")
+        review_frames(value["findings"], a, b)
         if value["quality"] != "usable" and not value["findings"]:
             fail(["findings"], "请定位阻碍交付的成片区间")
     if (
@@ -281,13 +319,31 @@ def model_input(root, s, i, snap):
                     + "；同一人沿用名称，新人物另记。"
                 )
             return prompt, [excerpt(root, Path(src["path"]), src["sha"], a, b)]
+        guide = []
+        for j, (line, role) in enumerate(
+            zip(i["lines"], s["reference"]["speakers"], strict=True), 1
+        ):
+            l, r = line["out"]
+            if a < r and l < b:
+                guide.append(
+                    {
+                        "line": j,
+                        "clip_seconds": [
+                            round((max(a, l) - a) / 30, 3),
+                            round((min(b, r) - a) / 30, 3),
+                        ],
+                        "reference_asr": line["asr_text"],
+                        "reference_role": role,
+                        "intended_actor": s["cast"][role],
+                    }
+                )
         return (
-            (
-                f"附件为当前 v{s['revision']} 实际渲染的带声剪辑，成片范围 [{a},{b}) 帧，30fps。"
-                "作为第一次看片的观众，按顺序复述实际听见或看见的问和答、是谁在讲、转折能否认出。"
-                "无法根据声音或外观确定时明确说明。关注明显重播和说话者切错。问题定位为成片绝对帧；"
-                "即使源片表情与对白不完全吻合，听得懂、能辨人即可交付。"
-            ),
+            f"附件是当前 v{s['revision']} 实际带原声的成片片段，局部0到{(b - a) / 30:.3f}秒。"
+            "先看片描述实际在画面上发言或回应的人，再和以下由已锁定原声与本次选角算出的对白时间表核对。"
+            "时间表给的是预期，不证明实际拍对；不能从附件辨认声音时记为reference_clock_only，仍可结合画面判断说者、接话和动作是否清楚。"
+            "优先保留能看懂的对白。稳定对话近景和合理的反应镜能复用；看到明显动作从头重放、切错人或观众会误解才定位。"
+            "如果素材本身遮嘴，分别报告说者是否可辨与口型能否核实。只把确实需要改画面的区间放进findings，start_s/end_s填局部秒数。"
+            "原声分句表：" + compact(guide),
             [excerpt(root, root / s["movie"]["file"], s["movie"]["sha"], a, b)],
         )
     sources = {
@@ -439,6 +495,7 @@ def apply_action(root, s, i, snap, name, args):
         }
     elif name == "record_review":
         a, b = s["watch"]["range"]
+        args = {**args, "findings": review_frames(args["findings"], a, b)}
         s["review"].append(
             dict(
                 revision=s["revision"],

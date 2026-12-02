@@ -81,7 +81,7 @@ def test_many_to_many_and_no_fake_completion():
     args = {
         "quality": "needs_work",
         "heard_and_seen": "不清楚",
-        "findings": [{"start": 25, "end": 30, "detail": "换人错"}],
+        "findings": [{"start_s": 25 / 30, "end_s": 1.0, "detail": "换人错"}],
     }
     apply_action(None, s, I, SNAP, "record_review", args)
     assert s["pending"] == [[25, 30]]
@@ -218,7 +218,11 @@ def test_crash_between_effect_and_commit_resumes_without_second_dispatch(
                         "last_line": 2,
                     }
                 ],
-                "turn": "turn",
+                "story_change": {
+                    "initial_meaning": "旧的看法",
+                    "final_meaning": "新的认识",
+                    "evidence_line": 2,
+                },
                 "speakers": ["x", "y"],
             }
             if not actions
@@ -371,3 +375,107 @@ def test_independent_read_pair_from_glm_dispatch(tmp_path):
     result = apply_action(None, s, I, SNAP, name, args)["individual_results"]
     assert s["watch"]["range"] == [0, 100] and result["0"]["status"] == "queued"
     assert s["skill"] == result["1"]["skill"]
+
+
+def test_reference_requires_a_story_claim_and_timed_evidence():
+    from fixed_dialogue_loop import CAPTURE
+
+    from omni_story.agent.tool_contract import parse_call
+
+    def parse(args):
+        msg = {
+            "tool_calls": [
+                {
+                    "id": "x",
+                    "type": "function",
+                    "function": {
+                        "name": "identify_reference",
+                        "arguments": json.dumps(args),
+                    },
+                }
+            ]
+        }
+        return parse_call({"message": msg}, [CAPTURE])
+
+    args = {
+        "scenes": [
+            {
+                "place": "室内",
+                "participants": ["a", "b"],
+                "first_line": 1,
+                "last_line": 2,
+            }
+        ],
+        "speakers": ["a", "b"],
+        "turn": "1",
+    }
+    with pytest.raises(ValueError):
+        parse(args)
+    del args["turn"]
+    args["story_change"] = {
+        "initial_meaning": "两人商量见面",
+        "final_meaning": "对方其实已经走了",
+        "evidence_line": 2,
+    }
+    name, value = parse(args)
+    read_action(name, value, {}, I)
+    value["story_change"]["evidence_line"] = 3
+    with pytest.raises(Rejected):
+        read_action(name, value, {}, I)
+
+
+def test_repair_one_incomplete_audio_group(tmp_path):
+    from fixed_dialogue_timeline import audio_assembly, from_audio_anchors
+
+    take = {"source": "a", "source_start_frame": 2}
+    groups = [
+        {"until": "L1", "takes": [{**take, "play_frames": 19}]},
+        {"until": "END", "takes": [take]},
+    ]
+    bad = ("assemble_on_audio", {"groups": groups})
+    fixed = (
+        "replace_draft_group",
+        {"revision": 1, "group_number": 1, "group": {"until": "L1", "takes": [take]}},
+    )
+    actions = iter([bad, fixed])
+
+    def call(tag, engine, prompt, files, **kwargs):
+        name, args = next(actions)
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "tool_calls": [
+                            {
+                                "id": tag,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": json.dumps(args),
+                                },
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    g = SimpleNamespace(root=tmp_path, call=call)
+    name, value, _ = native_action(
+        g,
+        "trial",
+        "",
+        [audio_assembly(SOURCES, LINES, 50)],
+        lambda n, a: from_audio_anchors(a, SOURCES, LINES, 50),
+    )
+    assert name == "assemble_on_audio" and value["groups"][1] == groups[1]
+
+
+def test_review_seconds_become_frames_with_local_offset():
+    from fixed_dialogue_loop import review_frames
+
+    row = {"start_s": 20, "end_s": 21, "detail": "重复"}
+    assert review_frames([row], 0, 915)[0]["start"] == 600
+    assert review_frames([row], 30, 945)[0]["end"] == 660
+    with pytest.raises(Rejected):
+        review_frames([row], 300, 315)

@@ -174,7 +174,12 @@ def native_action(
             (s for s in schemas if s["function"]["name"] == "submit_timeline"), None
         )
         assembly = next((s for s in schemas if s["function"]["name"] == "assemble"), None)
-        if assembly and draft is not None:
+        anchored = next((s for s in schemas if s["function"]["name"] == "assemble_on_audio"), None)
+        if anchored and draft is not None and "groups" in draft:
+            group = anchored["function"]["parameters"]["properties"]["groups"]["items"]
+            offered.append(fn("replace_draft_group","只更正尚未发表首剪的某一组，其他组沿用。group_number从1起。",{
+                "revision":{"type":"integer","const":revision},"group_number":{"type":"integer","minimum":1,"maximum":len(draft["groups"])},"group":group}))
+        if assembly and draft is not None and "cuts" in draft:
             row = assembly["function"]["parameters"]["properties"]["cuts"]["items"]
             fields = row["properties"]
             offered.append(fn("patch_submission", "只更正未提交首剪的指定行，其余刀沿用原草稿。row从1起。", {
@@ -326,6 +331,10 @@ def native_action(
                     verify(name, args)
                 return name, args, msg
             name, args = parse_call(choice, offered)
+            if name == "replace_draft_group":
+                updated = deepcopy(draft)
+                updated["groups"][args["group_number"]-1]=args["group"]
+                name,args="assemble_on_audio",updated
             if name == "patch_submission":
                 updated = deepcopy(draft)
                 touched = set()
@@ -370,7 +379,7 @@ def native_action(
             if name == "amend_draft":
                 args = revise_cuts(draft, args, revision)
                 name = "submit_timeline"
-            if name in ("submit_timeline","assemble"):
+            if name in ("submit_timeline","assemble","assemble_on_audio"):
                 draft = deepcopy(args)
                 revision += 1
             if verify:
