@@ -101,7 +101,12 @@ def test_browser_picks_once_and_stops_with_the_failed_review(tmp_path,monkeypatc
               for r,s in zip(('a','b'),('s1','s2'))]
         with pytest.raises(ValueError,match='恰好一行'):valid(dict(scenes=rows+rows[1:],cast_hints={'X':'C1'}))
         with pytest.raises(ValueError):valid(dict(scenes=rows,cast_hints={'X':'unknown'}))
-        return valid(dict(scenes=rows,cast_hints={'X':'C1'}))
+        with pytest.raises(ValueError,match=r"缺少参考角色 \['X'\]"):valid(dict(scenes=rows,cast_hints={'Y':'C1'}))
+        with pytest.raises(ValueError,match=r"backup须从中选一个"):valid(dict(scenes=rows,cast_hints={'X':'C1'}))
+        rows[1]['backup']=dict(rows[1],source='s3',takes=[dict(window='s3',start_s=0,end_s=4)])
+        extra=valid(dict(scenes=rows,cast_hints={'X':'C1','bystander':'C9'}))   # role only in must_see
+        assert extra['cast_hints']=={'X':'C1'}
+        return extra
     browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
         catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in data['scenes']],isolated_page_call=lambda:None,root=tmp_path)
     browser.d.records={s:[{'observation_id':s}] for s in data['scenes']}
@@ -242,6 +247,9 @@ def test_picked_seconds_intersect_only_the_retained_window():
             dict(window_id='win',source_start_s=106,source_end_s=115)]))
     result=multiscene_pick.ground(b,scene)
     assert result['usable_segments']==[dict(window_id='win',source_sha256='sha',source_start_s=106,source_end_s=109)]
+    outside=multiscene_pick.ground(b,dict(scene,takes={'win':[(101,104)]}))
+    assert outside['takes_replaced_by_audited_seconds' if False else 'takes_replaced_by_reviewed_seconds']
+    assert outside['usable_segments']==[dict(window_id='win',source_sha256='sha',source_start_s=106,source_end_s=113)]
 
 
 def test_partition_cannot_silently_omit_visible_beats():
@@ -288,6 +296,30 @@ def test_library_portraits_catch_two_ids_for_the_same_visible_partner(tmp_path):
     assert looks['casts']==[dict(a='C1',b='C3')]
 
 
+def test_cast_choices_always_include_a_verified_plan_with_unprovable_roles_unbound(tmp_path):
+    import hashlib,json
+    from PIL import Image
+    area=tmp_path/'library'; (area/'observations').mkdir(parents=True)
+    photo=tmp_path/'p.jpg';Image.new('RGB',(10,10),'white').save(photo)
+    digest=hashlib.sha256(photo.read_bytes()).hexdigest()
+    ids={'lid1':'C1','lid2':'C2'}
+    observed=dict(window={'entity_exemplars':[dict(entity_id=e,path=str(photo),sha256=digest) for e in ids]})
+    (area/'observations'/(hashlib.sha256(b'w').hexdigest()+'.json')).write_text(json.dumps(observed))
+    data=dict(folder=str(area/'scene_pick'),scenes={'one':{'characters':['C1','C2']}},
+              characters={c:dict(entity_id=e,appearance='look') for e,c in ids.items()})
+    ref=dict(scene_id='x',roles=['a','b'],turns=[dict(role='a',addressee_roles=['b'])])
+    # The only timed moment is C1 alone: no bound pair can prove that a talks to b.
+    windows={'one':[dict(window='w',actors=['C1','C2'],moments=[dict(at=[0,2],actors=['C1'],actor='C1',recipient=None)])]}
+    seen={}
+    def call(name,prompt,valid,path,*,image):
+        seen['choices']=json.loads(prompt.split('\n',1)[1])['choices']
+        return valid(dict(lookalikes=[],casts=['1']))
+    b=SimpleNamespace(root=tmp_path,d=SimpleNamespace(call=call))
+    looks=multiscene_pick.visual_cast_options(b,data,[ref],{'x':['one']},windows)
+    assert dict(a=None,b=None) in seen['choices'].values()
+    assert looks['casts'] and all(multiscene_pick.supports_performance(windows['one'],ref,c) for c in looks['casts'])
+
+
 def test_pair_must_act_in_the_story_seconds_and_not_just_appear_on_a_title_card():
     roles=[dict(role_id=r,entity_id=r,identity_confirmed=True) for r in 'abc']
     observed=dict(roles=roles,story_segments=[
@@ -300,6 +332,9 @@ def test_pair_must_act_in_the_story_seconds_and_not_just_appear_on_a_title_card(
     assert multiscene_pick.supports_performance([window],ref,dict(lead='a',partner='b'))
     assert not multiscene_pick.supports_performance([window],ref,dict(lead='a',partner='c'))
     assert moments[0]['at']==[2,5]
+    group=dict(roles=roles,events=[dict(local_start_s=2,local_end_s=5,role_ids=list('abc'),actor_id='a',recipient_id=['b','c'])])
+    pairs={(m['actor'],m['recipient']) for m in multiscene_pick.observed_moments(group,{r:r for r in 'abc'},0,8)}
+    assert pairs=={('a','b'),('a','c')}
 
 
 def test_insert_reserves_unique_frames_from_an_approved_performance():
@@ -485,3 +520,269 @@ def test_reference_exchange_rechecks_the_real_line_without_prior_speaker(tmp_pat
     result = review_exchange_speakers(source,rows,dict(leaver='long hair',stayer='short hair'),tmp_path,watch)
     assert list(result) == [4,5]
     assert result[4]['speaker'] == 'stayer' and result[5]['speaker'] is None
+
+
+def test_a_too_short_utterance_clip_is_widened_and_the_spoken_seconds_are_named(tmp_path):
+    # 21: GLM rejected a 0.44 s clip of the one-character line "谁" with 400/1210.
+    import hashlib
+    import subprocess
+    from pathlib import Path
+    from omni_story.library.reference_dialogue import review_exchange_speakers, utterance_window
+
+    assert utterance_window(3.0,4.5,10.0)==(3.0,4.5)
+    assert utterance_window(5.0,5.4,10.0)==(4.7,5.7)
+    assert utterance_window(0.1,0.5,10.0)==(0.0,1.0) and utterance_window(9.7,9.9,10.0)==(9.0,10.0)
+    path = tmp_path/'reference.mp4'
+    subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=c=red:s=96x54:r=12:d=3',
+                    '-c:v','libx264','-threads','1',str(path)],check=True)
+    source = dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    rows = [dict(line_id=1,start_s=1.3,end_s=1.7,text='Who',kind='speech',role='a',on_screen=False)]
+    seen = {}
+    def watch(name, prompt, validate, media, *, image=False):
+        if image:
+            return validate(dict(rows=[dict(tag='D1',speaker='b',listeners=['a'],frames=['D1.1','D1.3'],cue='mouth')]))
+        seen.update(prompt=prompt, duration=float(subprocess.check_output(['ffprobe','-v','error','-show_entries',
+                    'format=duration','-of','csv=p=0',media]).decode()))
+        return validate(dict(speaker='b',cue='mouth opens'))
+    result = review_exchange_speakers(source,rows,dict(a='long hair',b='short hair'),tmp_path,watch)
+    assert result[1]['speaker'] == 'b'
+    assert seen['duration'] >= 0.95 and '第0.30至0.70秒' in seen['prompt']
+
+
+def test_unusable_pick_after_watching_falls_back_to_the_backup_named_in_the_same_pick(tmp_path,monkeypatch):
+    import json
+    from omni_story.library.material_browser import MaterialBrowser
+    from omni_story.library import scene_pick
+    refs=[dict(scene_id='a',roles=['X'],line_ids=[1]),dict(scene_id='b',roles=['X'],line_ids=[])]
+    data=dict(characters={'C1':{'appearance':'round ears','entity_id':'global'}},scenes={s:dict(record=s,window_ids=[s],characters=['C1'],source_start_s=0,source_end_s=4) for s in ['s1','s2','s3']})
+    ranks=[]
+    def call(stage,prompt,valid,*args):
+        if 'page' in stage:return valid(dict(options={'a':['s1'],'b':['s2','s3']}))
+        ranks.append(stage)
+        assert 'backup' in prompt
+        row=lambda r,s:dict(reference=r,source=s,entry='in '+s,exit='out',transition='t',takes=[dict(window=s,start_s=0,end_s=4)])
+        return valid(dict(scenes=[dict(row('a','s1'),backup=None),dict(row('b','s2'),backup=row('b','s3'))],cast_hints={'X':'C1'}))
+    browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
+        catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in data['scenes']],isolated_page_call=lambda:None,root=tmp_path)
+    browser.d.records={s:[{'observation_id':s}] for s in data['scenes']}
+    observed=dict(roles=[dict(role_id='A',entity_id='global',identity_confirmed=True)],
+                  events=[dict(local_start_s=0,local_end_s=4,role_ids=['A'],actor_id='A')])
+    browser.d.route.store=SimpleNamespace(get=lambda _:dict(window=dict(source_start_s=0,source_end_s=4,observation=observed)))
+    monkeypatch.setattr(scene_pick,'load',lambda root:data)
+    def ground(browser,scene):
+        wid=scene['window_ids'][0]
+        if wid=='s2':raise ValueError('no independently observed footage for s2')   # readable text after masks
+        return dict(window_ids=[wid],usable_segments=[dict(window_id=wid,source_sha256=wid,source_start_s=0,source_end_s=4)])
+    monkeypatch.setattr(multiscene_pick,'ground',ground)
+    reviewed=[]
+    monkeypatch.setattr(multiscene_pick,'review_sequence',lambda browser,rows,*a:reviewed.append([r['source'] for r in rows]) or {})
+    monkeypatch.setattr(multiscene_pick,'compose',lambda rows:dict(scene_sequence=[dict(r) for r in rows]))
+    monkeypatch.setattr(multiscene_pick,'group_units',lambda plan,refs:None)
+    MaterialBrowser.run(browser)
+    assert ranks==['material_scene_sequence_rank_1'] and reviewed==[['s1','s3']]
+    plan=json.loads((tmp_path/'scene_pick.json').read_text())['plan']
+    b=plan['scene_sequence'][1]
+    assert b['source']=='s3' and b['entry']=='in s3'
+    assert b['primary_unusable']['source']=='s2' and 'no independently observed footage' in b['primary_unusable']['reason']
+
+
+def test_review_rejection_swaps_in_the_unused_backup_once(tmp_path,monkeypatch):
+    import json
+    from omni_story.library.material_browser import MaterialBrowser
+    from omni_story.library import scene_pick
+    refs=[dict(scene_id='a',roles=['X'],line_ids=[1]),dict(scene_id='b',roles=['X'],line_ids=[])]
+    data=dict(characters={'C1':{'appearance':'round ears','entity_id':'global'}},scenes={s:dict(record=s,window_ids=[s],characters=['C1'],source_start_s=0,source_end_s=4) for s in ['s1','s2','s3']})
+    def call(stage,prompt,valid,*args):
+        if 'page' in stage:return valid(dict(options={'a':['s1'],'b':['s2','s3']}))
+        row=lambda r,s:dict(reference=r,source=s,entry='in '+s,exit='out',transition='t',takes=[dict(window=s,start_s=0,end_s=4)])
+        return valid(dict(scenes=[dict(row('a','s1'),backup=None),dict(row('b','s2'),backup=row('b','s3'))],cast_hints={'X':'C1'}))
+    browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
+        catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in data['scenes']],isolated_page_call=lambda:None,root=tmp_path)
+    browser.d.records={s:[{'observation_id':s}] for s in data['scenes']}
+    observed=dict(roles=[dict(role_id='A',entity_id='global',identity_confirmed=True)],
+                  events=[dict(local_start_s=0,local_end_s=4,role_ids=['A'],actor_id='A')])
+    browser.d.route.store=SimpleNamespace(get=lambda _:dict(window=dict(source_start_s=0,source_end_s=4,observation=observed)))
+    monkeypatch.setattr(scene_pick,'load',lambda root:data)
+    monkeypatch.setattr(multiscene_pick,'ground',lambda browser,scene:dict(window_ids=scene['window_ids'],usable_segments=[
+        dict(window_id=scene['window_ids'][0],source_sha256='x',source_start_s=0,source_end_s=4)]))
+    reviewed=[]
+    def review(browser,rows,refs,index,*a):
+        reviewed.append((index,[r['source'] for r in rows]))
+        if index==1:raise multiscene_pick.PictureMismatch(['b 黑条挡脸'],dict(scenes=[dict(reference='a',ok=True),dict(reference='b',ok=False,reason='黑条挡脸')]),{},tmp_path/'v.mp4')
+        return {}
+    monkeypatch.setattr(multiscene_pick,'review_sequence',review)
+    monkeypatch.setattr(multiscene_pick,'compose',lambda rows:dict(scene_sequence=[dict(r) for r in rows]))
+    monkeypatch.setattr(multiscene_pick,'group_units',lambda plan,refs:None)
+    MaterialBrowser.run(browser)
+    assert reviewed==[(1,['s1','s2']),(2,['s1','s3'])]
+    b=json.loads((tmp_path/'scene_pick.json').read_text())['plan']['scene_sequence'][1]
+    assert b['source']=='s3' and b['primary_unusable']=={**b['primary_unusable'],'source':'s2','reason':'review: 黑条挡脸'}
+    # a scene the program rejects (ok=true, direction missing) is swapped too
+    row=dict(reference='b',source='s2',takes=[],entry='e',exit='x',transition='t',backup=dict(source='s3',takes=[],entry='e3',exit='x',transition='t'))
+    monkeypatch.setattr(multiscene_pick,'ground_with_backup',lambda browser,pool,windows,r:dict(usable_segments=[]))
+    out=multiscene_pick.backup_rows(None,{},{},[row],dict(scenes=[dict(reference='b',ok=True)]),['b 缺少说者到听者的实际交流 [(X, Y)]'])
+    assert out[0]['source']=='s3' and out[0]['primary_unusable']['reason'].startswith('review: b 缺少')
+    # a backup already used by grounding is not swapped again
+    assert multiscene_pick.backup_rows(None,{},{},[dict(b)],dict(scenes=[dict(reference='b',ok=False)])) is None
+
+
+def test_cut_off_pick_is_asked_once_more_in_compact_form(tmp_path,monkeypatch):
+    from omni_story.library.material_browser import MaterialBrowser
+    from omni_story.library import scene_pick
+    from omni_story.library.state import ProviderOutputCut
+    refs=[dict(scene_id='a',roles=['X'],line_ids=[1]),dict(scene_id='b',roles=['X'],line_ids=[])]
+    data=dict(characters={'C1':{'appearance':'round ears','entity_id':'global'}},scenes={s:dict(record=s,window_ids=[s],characters=['C1'],source_start_s=0,source_end_s=4) for s in ('s1','s2')})
+    stages=[]
+    def call(stage,prompt,valid,*args):
+        if 'page' in stage:return valid(dict(options={'a':['s1'],'b':['s2']}))
+        stages.append(stage)
+        if stage=='material_scene_sequence_rank_1':raise ProviderOutputCut(stage,'glm_9','{"scenes":[{"ref')
+        assert '被截断' in prompt
+        return valid(dict(scenes=[dict(reference=r,source=s,entry='in',exit='out',transition='t',backup=None,
+                                       takes=[dict(window=s,start_s=0,end_s=4)]) for r,s in (('a','s1'),('b','s2'))],cast_hints={'X':'C1'}))
+    browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
+        catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in ('s1','s2')],isolated_page_call=lambda:None,root=tmp_path)
+    browser.d.records={s:[{'observation_id':s}] for s in ('s1','s2')}
+    observed=dict(roles=[dict(role_id='A',entity_id='global',identity_confirmed=True)],
+                  events=[dict(local_start_s=0,local_end_s=4,role_ids=['A'],actor_id='A')])
+    browser.d.route.store=SimpleNamespace(get=lambda _:dict(window=dict(source_start_s=0,source_end_s=4,observation=observed)))
+    monkeypatch.setattr(scene_pick,'load',lambda root:data)
+    monkeypatch.setattr(multiscene_pick,'ground',lambda browser,scene:dict(window_ids=scene['window_ids'],usable_segments=[
+        dict(window_id=scene['window_ids'][0],source_sha256='x',source_start_s=0,source_end_s=4)]))
+    monkeypatch.setattr(multiscene_pick,'review_sequence',lambda *a:{})
+    monkeypatch.setattr(multiscene_pick,'compose',lambda rows:dict(scene_sequence=[dict(r) for r in rows]))
+    monkeypatch.setattr(multiscene_pick,'group_units',lambda plan,refs:None)
+    MaterialBrowser.run(browser)
+    assert stages==['material_scene_sequence_rank_1','material_scene_sequence_rank_1_compact']
+    assert (tmp_path/'sequence_rank_output_cut.json').is_file()
+
+
+def test_performance_gap_names_the_missing_person_and_pair():
+    ref=dict(roles=['A','B'],turns=[dict(role='A',addressee_roles=['B'])])
+    rows=[dict(window='w',actors=['C1','C2'],moments=[dict(at=[0,2],actors=['C1'],actor='C1',recipient=None)])]
+    gap=multiscene_pick.performance_gap(rows,ref,{'A':'C1','B':'C2'})
+    assert 'B(C2)' in gap and '缺A(C1)与B(C2)' in gap
+    assert not multiscene_pick.supports_performance(rows,ref,{'A':'C1','B':'C2'})
+
+
+def test_pick_reports_all_seconds_problems_at_once_and_takes_the_only_verified_cast(tmp_path,monkeypatch):
+    # 21 薛甄珠吵架 11-29: cast echo, scene_1's seconds and scene_2's backup surfaced one per repair.
+    from omni_story.library.material_browser import MaterialBrowser
+    from omni_story.library import scene_pick
+    refs=[dict(scene_id='a',roles=['X','Y'],line_ids=[1],turns=[dict(role='X',addressee_roles=['Y'])]),
+          dict(scene_id='b',roles=['X'],line_ids=[])]
+    data=dict(characters={'C1':{'appearance':'red','entity_id':'e1'},'C2':{'appearance':'blue','entity_id':'e2'}},
+              scenes={s:dict(record=s,window_ids=[s],characters=['C1','C2'],source_start_s=0,source_end_s=4) for s in ('s1','s2','s3','s4')})
+    roles=[dict(role_id='A',entity_id='e1',identity_confirmed=True),dict(role_id='B',entity_id='e2',identity_confirmed=True)]
+    talk=dict(roles=roles,events=[dict(local_start_s=0,local_end_s=2,role_ids=['A','B'],actor_id='A',recipient_id='B'),
+                                  dict(local_start_s=2,local_end_s=4,role_ids=['A'],actor_id='A')])
+    split=dict(roles=roles,events=[dict(local_start_s=0,local_end_s=2,role_ids=['A'],actor_id='A'),
+                                   dict(local_start_s=2,local_end_s=4,role_ids=['B'],actor_id='B')])
+    observed={'s1':talk,'s2':talk,'s3':split,'s4':split}
+    monkeypatch.setattr(multiscene_pick,'visual_cast_options',lambda *a:dict(casts=[{'X':'C1','Y':'C2'}],lookalikes=[]))
+    replies=[]
+    def call(stage,prompt,valid,*args):
+        if 'page' in stage:return valid(dict(options={'a':['s1','s2'],'b':['s3','s4']}))
+        row=lambda r,s,a,b:dict(reference=r,source=s,entry='in',exit='out',transition='t',takes=[dict(window=s,start_s=a,end_s=b)])
+        first=dict(cast_hints={'X':'C2','Y':'C1'},scenes=[dict(row('a','s1',2,4),backup=row('a','s2',0,2)),
+                                                          dict(row('b','s3',0,2),backup=row('b','s4',2,4))])
+        with pytest.raises(ValueError) as err:valid(first)
+        replies.append(str(err.value))
+        fixed=dict(cast_hints={'X':'C2','Y':'C1'},scenes=[dict(row('a','s1',0,2),backup=row('a','s2',0,2)),
+                                                          dict(row('b','s3',0,2),backup=row('b','s4',0,2))])
+        return valid(fixed)
+    browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
+        catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in data['scenes']],isolated_page_call=lambda:None,root=tmp_path)
+    browser.d.records={s:[{'observation_id':s}] for s in data['scenes']}
+    browser.d.route.store=SimpleNamespace(get=lambda oid:dict(window=dict(source_start_s=0,source_end_s=4,observation=observed[oid])))
+    monkeypatch.setattr(scene_pick,'load',lambda root:data)
+    monkeypatch.setattr(multiscene_pick,'ground',lambda browser,scene:dict(window_ids=scene['window_ids'],usable_segments=[
+        dict(window_id=scene['window_ids'][0],source_sha256='x',source_start_s=0,source_end_s=4)]))
+    monkeypatch.setattr(multiscene_pick,'review_sequence',lambda *a:{})
+    monkeypatch.setattr(multiscene_pick,'compose',lambda rows:dict(scene_sequence=[dict(r) for r in rows]))
+    monkeypatch.setattr(multiscene_pick,'group_units',lambda plan,refs:None)
+    plan=MaterialBrowser.run(browser)
+    message=replies[0]
+    assert '须同时修正以下全部问题' in message and 'cast_hints' not in message
+    assert 'a 的所选秒数' in message and 'b 的backup' in message and '未出现：X(C1)' in message
+    assert message.count('之间的moments互动')<=1
+    import json
+    saved=json.loads((tmp_path/'scene_pick.json').read_text())['plan']
+    assert saved['cast_hints']=={'X':'C1','Y':'C2'}
+
+
+def test_a_null_role_is_cast_from_people_in_the_picked_seconds(tmp_path,monkeypatch):
+    # 21 薛甄珠吵架 11-29: the third role stayed null, the pick chose two-person seconds and the
+    # review found it missing in every unit. The pick now fills it with someone present (user 11-29).
+    from omni_story.library.material_browser import MaterialBrowser
+    from omni_story.library import scene_pick
+    refs=[dict(scene_id='a',roles=['X','Y'],line_ids=[1],turns=[dict(role='Y',addressee_roles=['X'])]),dict(scene_id='b',roles=['X'],line_ids=[])]
+    data=dict(characters={'C1':{'appearance':'red','entity_id':'e1'},'C2':{'appearance':'blue','entity_id':'e2'}},
+              scenes={s:dict(record=s,window_ids=[s],characters=['C1','C2'],source_start_s=0,source_end_s=4) for s in ('s1','s2','s3','s4')})
+    roles=[dict(role_id='A',entity_id='e1',identity_confirmed=True),dict(role_id='B',entity_id='e2',identity_confirmed=True)]
+    apart=dict(roles=roles,events=[dict(local_start_s=0,local_end_s=2,role_ids=['A'],actor_id='A'),
+                                   dict(local_start_s=2,local_end_s=4,role_ids=['B'],actor_id='B')])
+    monkeypatch.setattr(multiscene_pick,'visual_cast_options',lambda *a:dict(casts=[{'X':'C1','Y':None}],lookalikes=[]))
+    errors=[]
+    def call(stage,prompt,valid,*args):
+        if 'page' in stage:return valid(dict(options={'a':['s1','s2'],'b':['s3','s4']}))
+        assert '须补认' in prompt
+        row=lambda s,a,b,ref='a':dict(reference=ref,source=s,entry='in',exit='out',transition='t',takes=[dict(window=s,start_s=a,end_s=b)])
+        with pytest.raises(ValueError) as err:
+            valid(dict(cast_hints={'X':'C1','Y':'C2'},scenes=[dict(row('s1',0,2),backup=row('s2',0,4)),dict(row('s3',0,2,'b'),backup=row('s4',0,2,'b'))]))
+        errors.append(str(err.value))
+        with pytest.raises(ValueError):
+            valid(dict(cast_hints={'X':'C1','Y':'C9'},scenes=[dict(row('s1',0,4),backup=row('s2',0,4)),dict(row('s3',0,2,'b'),backup=row('s4',0,2,'b'))]))
+        return valid(dict(cast_hints={'X':'C1','Y':'C2'},scenes=[dict(row('s1',0,4),backup=row('s2',0,4)),dict(row('s3',0,2,'b'),backup=row('s4',0,2,'b'))]))
+    browser=SimpleNamespace(d=SimpleNamespace(route=SimpleNamespace(scenes=refs,config={}),seen=set(),call=call),
+        catalog_rows=lambda:[dict(window_id=s,summary='talk') for s in data['scenes']],isolated_page_call=lambda:None,root=tmp_path)
+    browser.d.records={s:[{'observation_id':s}] for s in data['scenes']}
+    browser.d.route.store=SimpleNamespace(get=lambda oid:dict(window=dict(source_start_s=0,source_end_s=4,observation=apart)))
+    monkeypatch.setattr(scene_pick,'load',lambda root:data)
+    monkeypatch.setattr(multiscene_pick,'ground',lambda browser,scene:dict(window_ids=scene['window_ids'],usable_segments=[
+        dict(window_id=scene['window_ids'][0],source_sha256='x',source_start_s=0,source_end_s=4)]))
+    monkeypatch.setattr(multiscene_pick,'review_sequence',lambda *a:{})
+    monkeypatch.setattr(multiscene_pick,'compose',lambda rows:dict(scene_sequence=[dict(r) for r in rows]))
+    monkeypatch.setattr(multiscene_pick,'group_units',lambda plan,refs:None)
+    MaterialBrowser.run(browser)
+    assert '没有补认的Y(C2)' in errors[0]
+    import json
+    assert json.loads((tmp_path/'scene_pick.json').read_text())['plan']['cast_hints']=={'X':'C1','Y':'C2'}
+
+
+def test_review_format_errors_are_reported_together(tmp_path,monkeypatch):
+    import subprocess
+    rows=[part('a','one','w1',0,16),part('b','two','w2',0,16)]
+    refs=[dict(scene_id='a',roles=['boss']),dict(scene_id='b',roles=['boss'])]
+    def scene(ref,clip,at):
+        return dict(reference=ref,ok=True,people=[dict(role='boss',actor='C5',clip=clip,at_s=at,evidence='armor sits')],exchanges=[])
+    seen=[]
+    def call(stage,prompt,valid,media):
+        assert '不能作为clip' in prompt
+        with pytest.raises(ValueError) as e:valid(dict(scenes=[scene('a','REF1',17),scene('b','S2W1',3)],joins=[]))
+        seen.append(str(e.value))
+        return valid(dict(scenes=[scene('a','S1W1',3),scene('b','S2W1',3)],joins=[dict(to='b',ok=True,evidence='same boss walks on')]))
+    monkeypatch.setattr(subprocess,'run',lambda *args,**kwargs:None)
+    browser=SimpleNamespace(root=tmp_path,d=SimpleNamespace(call=call),proxies={w:{'proxy':{'source_start_s':0,'path':w+'.mp4'}} for w in ('w1','w2')})
+    multiscene_pick.review_sequence(browser,rows,refs,1,{'boss':'C5'},{'C5':'armor'})
+    assert 'a：' in seen[0] and 'REF' in seen[0] and '"b"' in seen[0] and '全部2场' in seen[0]
+
+
+def test_cut_text_reply_is_asked_once_more_shorter_except_where_handled(monkeypatch):
+    from omni_story.library import story_dialogue
+    from omni_story.library.autonomous_material import Discovery
+    from omni_story.library.state import ProviderOutputCut
+    seen=[]
+    def base(self,name,prompt,validate,media=None,*,image=False):
+        seen.append(name)
+        if not name.endswith('_cutretry'):raise ProviderOutputCut(name,'glm_1','{"reference_checks":[{"ev')
+        assert '被服务商截断' in prompt
+        return {'ok':True}
+    monkeypatch.setattr(Discovery,'call',base)
+    d=story_dialogue.StoryDialogue.__new__(story_dialogue.StoryDialogue)
+    d.state=SimpleNamespace(set_artifact=lambda *a,**k:None)
+    valid=lambda v:v
+    assert d.call('material_scene_script_story_review_1_0','p',valid)=={'ok':True}
+    assert seen==['material_scene_script_story_review_1_0','material_scene_script_story_review_1_0_cutretry']
+    with pytest.raises(ProviderOutputCut):d.call('material_scene_sequence_rank_1','p',valid)
+    with pytest.raises(ProviderOutputCut):d.call('material_scene_browser_decide_1','p',valid)

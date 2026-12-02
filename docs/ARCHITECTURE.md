@@ -1,4 +1,38 @@
-# 架构
+# 架构与运行
+
+## 当前对白制作链路
+
+同一生产模型读参考，写出场数、人物关系和梗。选材结合参考状态和全库文字索引产生有源文件、起止时间和指纹的连续素材。剪辑模型看到逐句时钟与素材概览，用 `inspect_source`、`edit_dialogue`、`watch_cues`、`finish` 看原片、改对白段对应的画面、复看和交付。每次请求能使用的工具由当前版本、看片机会和剩余预算决定。真实剪点由时间轴编译器落到源帧，FFmpeg 按原声时钟渲染。下一轮会收到每个调用 ID 的执行、延后或拒绝结果。
+
+| 要查的问题 | 第一处代码或运行文件 |
+| --- | --- |
+| 从哪里决定生产模型、单条预算 | [composition.py](../src/omni_story/app/composition.py)，默认每条 17 次请求、122,000 token，阶段另有上限 |
+| 哪些场景和人物进了下一阶段 | [selection.py](../src/omni_story/app/application/usecases/selection.py)，会话里的 `reference-state.json`、`目录召回.json`、`文字选材冻结.json` 和 `交付原片.json` |
+| 工具有没有传错角色、帧号或版本 | [工具菜单](../src/omni_story/app/application/tools/dialogue.py)、[领域校验](../src/omni_story/app/domain/timeline.py)、逐轮 `trace.json` |
+| 哪笔请求已经发出，能否安全恢复 | [GLM 网关](../src/omni_story/app/infrastructure/model_gateway.py)、[Luna 网关](../src/omni_story/app/infrastructure/luna.py)、`ledger/` 和 SQLite 预算 |
+| 如何单独验证剪点、原声和冻结后评分 | [评测入口和口径](../eval/README.md) |
+
+## 模型与媒体配置
+
+GLM 复用已有制作服务器。客户端配置 `MONTAGE_SSH`（接受远端命令的 SSH 包装器）、`MONTAGE_SYNC`（接受源文件及 host:dest 的同步程序）、`MONTAGE_HOST` 和 `MONTAGE_REMOTE_DIR`。远端具备同版 Python 包、模型配置、`media/` 和可写回执目录。将 [model_gateway.py](../src/omni_story/app/infrastructure/model_gateway.py) 的**文件内容**以 `model_request.py` 部署到远端目录。通过 `MONTAGE_REMOTE_PACKAGE`、`MONTAGE_REMOTE_PYTHON` 指定远端包与解释器。worker 端 `MONTAGE_SERVER_CONFIG` 可指定既有服务器配置。独立运行 `python -m omni_story.app.worker` 时用 `MONTAGE_WORKER_HOME` 指定媒体和回执目录。
+
+Luna 从环境读取 `OPENAI_API_KEY`，直连 OpenAI Chat Completions。原视频转为带时间的实帧图，每段最多 24 帧。对白文本和原声时钟随会话保存，导出保留原声。选材目录里的 `source` 可以是本机素材路径；配置了 `MONTAGE_SSH` 时按远端素材路径解释。两种模型都接同一套工具和时间轴规则。
+
+目录 JSON 有 `scenes`、`windows` 两张表。场号映射到描述数组，第二项用 `|内容` 分隔元信息和场景描述。窗口号形如 `s1:1`，记录 `source`、`source_sha`、`start`、`end`（秒）、`action`、`speech`、`people`。可运行的最小输入与真实音视频生成过程见 [端到端测试](../tests/agent/test_layered_release.py)。
+
+## 版本与回滚
+
+发布前的远端 `main` 是 `1751abb`。固定标签 `archive/main-before-layered-agent-20261203` 可在独立目录检出。发布使用双父合并提交，第一父是旧 `main`，保留逐步开发历史。
+
+```bash
+git fetch origin --tags
+git worktree add --detach ../agentic-video-previous archive/main-before-layered-agent-20261203
+```
+
+如需将主线恢复，基于最新 `origin/main` 创建回滚分支，对本次发布的合并提交执行 `git revert -m 1 <发布合并提交SHA>`，验收后合回主线。这样保留发布和回滚的审计记录。
+
+## 既有创作与批量执行系统
+
 
 系统分为共享素材知识、单条创作和批量执行三部分。模型负责创作选择，程序负责来源、时间、实际执行和状态记录。
 

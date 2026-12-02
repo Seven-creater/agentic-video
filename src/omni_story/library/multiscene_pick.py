@@ -2,7 +2,7 @@
 import json
 
 from . import scene_pick
-from .state import LibraryStopped, json_sha, write_json
+from .state import LibraryStopped, ProviderOutputCut, json_sha, write_json
 
 
 def observed_moments(observed, codes, lo, hi):
@@ -18,11 +18,17 @@ def observed_moments(observed, codes, lo, hi):
         mid=(a+b)/2
         if any(seg.get('kind') in ('title','credits','transition','ad','graphic') and
                seg['local_start_s']<=mid<seg['local_end_s'] for seg in segments):continue
-        visible=sorted({local[r] for r in event.get('role_ids',[]) if r in local})
-        if visible:
-            moments.append(dict(at=[round(a,3),round(b,3)],actors=visible,
-                actor=local.get(event.get('actor_id')),recipient=local.get(event.get('recipient_id')),
-                action=event.get('observed_fact') or event.get('action','')))
+        visible=sorted({local[r] for r in event.get('role_ids',[]) if isinstance(r,str) and r in local})
+        if not visible:continue
+        # An event may name several actors or recipients (02 雪山救狐狸 11-28: a list crashed the
+        # pick). Each named pair becomes its own directed moment over the same seconds.
+        def named(value):
+            ids=value if isinstance(value,list) else [value]
+            return [local.get(i) for i in ids if isinstance(i,str)] or [None]
+        for actor in named(event.get('actor_id')):
+            for recipient in named(event.get('recipient_id')):
+                moments.append(dict(at=[round(a,3),round(b,3)],actors=visible,actor=actor,recipient=recipient,
+                    action=event.get('observed_fact') or event.get('action','')))
     return moments
 
 
@@ -37,6 +43,26 @@ def supports_performance(rows,ref,cast):
              if t.get('on_screen') is not False and t.get('role') in cast and cast.get(t['role'])
              for other in t.get('addressee_roles',[]) if other in ref['roles'] and cast.get(other)}
     return all(pair in pairs for pair in targets)
+
+
+def performance_gap(rows,ref,cast):
+    """What supports_performance found missing in these seconds, in words a repair can act on."""
+    moments=[m for w in rows for m in w.get('moments',[])]
+    need={cast[r]:r for r in ref['roles'] if cast.get(r)}
+    seen={a for m in moments for a in m['actors']} if moments else {a for w in rows for a in w['actors']}
+    out=['未出现：'+'、'.join(f'{role}({actor})' for actor,role in need.items() if actor not in seen)] if set(need)-seen else []
+    pairs={frozenset((m['actor'],m['recipient'])) for m in moments if m['actor'] and m['recipient']}
+    named=set()   # the pair check is unordered; one line per pair, not one per speaking direction
+    for t in ref.get('turns',[]):
+        if t.get('on_screen') is False or not cast.get(t.get('role')):continue
+        for other in t.get('addressee_roles',[]):
+            pair=frozenset((cast[t['role']],cast.get(other)))
+            if other in ref['roles'] and cast.get(other) and pair not in pairs and pair not in named:
+                named.add(pair)
+                out.append(f"缺{t['role']}({cast[t['role']]})与{other}({cast[other]})之间的moments互动")
+    hits=sorted({(w['window'],m['at'][0],m['at'][1]) for w in rows for m in w.get('moments',[])
+                 if frozenset((m['actor'],m['recipient']))<=set(need) and m['actor'] and m['recipient']})
+    return '；'.join(dict.fromkeys(out))+(('。所选秒数内已有的双人moments：'+str(hits[:6])) if hits else '')
 
 
 def window_options(browser, data, selected):
@@ -112,30 +138,37 @@ def visual_cast_options(browser, data, refs, options, windows):
     memberships={sid:sorted({code for w in rows for code in w['actors']}) for sid,rows in windows.items()}
     # Enumerate only assignments that have timed visual evidence in every reference unit.
     # Join progressively through each scene to avoid building a Cartesian product of the cast.
+    # A role may stay unbound (None) for the whole plan: it is then checked later on the picked
+    # picture instead of on catalog records (02 雪山救狐狸 11-28: 6 roles over 17 units had no
+    # fully bound plan, the model was asked to invent one and every reply failed). The all-None
+    # plan supports every unit, so there is always at least one program-verified choice.
     from itertools import permutations
+    from math import perm
     partial=[({},0)]
     for ref in refs:
-        from math import perm
-        if sum(perm(len(memberships[sid]),len(ref['roles'])) for sid in options[ref['scene_id']])>25000:
-            partial=[]
-            break
+        k=len(ref['roles'])
         counts={}
         for sid in options[ref['scene_id']]:
             ws=windows[sid]
-            for assignment in permutations(memberships[sid],len(ref['roles'])):
+            pool_ids=memberships[sid]+[None]*k
+            if perm(len(pool_ids),k)>25000:
+                continue
+            for assignment in set(permutations(pool_ids,k)):
                 trial=dict(zip(ref['roles'],assignment))
                 if supports_performance(ws,ref,trial):counts[assignment]=counts.get(assignment,0)+1
+        counts.setdefault((None,)*k,1)
         next_plans={}
         for proposal,score in partial:
             for assignment,n in counts.items():
                 trial=dict(zip(ref['roles'],assignment))
                 if any(r in proposal and proposal[r]!=a for r,a in trial.items()):continue
                 combined={**proposal,**trial}
-                if len(set(combined.values()))!=len(combined):continue
-                key=tuple(sorted(combined.items()))
+                bound=[a for a in combined.values() if a is not None]
+                if len(set(bound))!=len(bound):continue
+                key=tuple(sorted(combined.items(),key=lambda kv:kv[0]))
                 next_plans[key]=max(next_plans.get(key,0),score+n)
-        partial=[(dict(k),score) for k,score in sorted(next_plans.items(),key=lambda kv:(-kv[1],kv[0]))[:150]]
-        if not partial:break
+        bound_count=lambda kv:sum(1 for _,a in kv[0] if a is not None)
+        partial=[(dict(k),score) for k,score in sorted(next_plans.items(),key=lambda kv:(-bound_count(kv),-kv[1],str(kv[0])))[:150]]
     # Include alternatives with different common performers, not just the highest-frequency actor.
     preferred=[cast for cast,_ in partial]
     def valid(v):
@@ -146,7 +179,12 @@ def visual_cast_options(browser, data, refs, options, windows):
         if isinstance(plans,dict):
             plans=v['casts']=[plans]
         if preferred and isinstance(plans,list):
-            plans=[preferred[entry-1] if type(entry) is int and 1<=entry<=len(preferred) else entry for entry in plans]
+            # 15 黑虎阿福 11-29: the model wrote the choice numbers as strings ("1"), three times.
+            number=lambda e:int(e) if isinstance(e,str) and e.strip().isdigit() else e
+            plans=[number(e) for e in plans]
+            if any(type(e) is int and not 1<=e<=len(preferred) for e in plans):
+                raise ValueError('casts只填1至'+str(len(preferred))+'的方案序号整数')
+            plans=[preferred[entry-1] if type(entry) is int else entry for entry in plans]
         if not isinstance(plans,list) or not plans:raise ValueError('casts须为分配数组，每组填写故事角色到照片编号。可选：'+str(codes))
         valid_plans=[]
         errors=[]
@@ -160,10 +198,15 @@ def visual_cast_options(browser, data, refs, options, windows):
                 errors.append('角色只填图上的演员编号或null，当前为 '+str(ids));continue
             if any(len(set(g)&set(ids))>1 for g in aliases):
                 errors.append('同一方案的演员外观无法区分 '+str(ids));continue
-            missing=[ref['scene_id'] for ref in refs if not any(
+            missing=[ref for ref in refs if not any(
                 supports_performance(windows[sid],ref,plan) for sid in options[ref['scene_id']])]
             if missing:
-                errors.append('候选登记演员不足 '+str(missing)+' '+str(ids));continue
+                need=[dict(unit=ref['scene_id'],roles={r:plan.get(r) for r in ref['roles']},
+                           talks=[[t['role'],o] for t in ref.get('turns',[]) for o in t.get('addressee_roles',[])
+                                  if t.get('on_screen') is not False])[:4] for ref in missing[:6]]
+                errors.append('这些段落的候选里没有带时间的记录证明所填演员同场且按talks方向交流：'
+                              +json.dumps(need,ensure_ascii=False)+'。换能证明的演员，或把证明不了的角色填null（之后按实际选段看片）')
+                continue
             if plan not in valid_plans:valid_plans.append(plan)
         if not valid_plans:raise ValueError('；'.join(errors)+'。可用演员编号 '+str(codes))
         v['casts']=valid_plans
@@ -181,7 +224,8 @@ def visual_cast_options(browser, data, refs, options, windows):
     valid.revalidated_protocol_repair=True
     if preferred:
         prompt=('只返回JSON。看所有登记人物的实际照片，找出普通观众分不清的相似编号lookalikes。'
-                '从给定候选分配中选1至3个方案序号填casts。每个方案已由程序验过有实际时间段内的人物交流记录。'
+                '从给定候选分配中选1至3个方案序号填casts。每个方案已由程序验过有实际时间段内的人物交流记录；'
+                '值为null的角色暂不绑定演员，之后按实际选中的画面核验，优先选绑定角色多且外观清楚的方案。'
                 '不同参考角色选视觉差别清晰的演员，跨场同一角色固定。候选人物是改编演员，参考名字和外观无需模仿。'
                 '有的登记图其实是同一人的正面、侧面、远近变化，或被错误描述为戴不同头饰；把这些放在同一相似组。'
                 '返回 {"lookalikes":[["编号","编号"]],"casts":[方案序号]}。只填编号和序号。\n'
@@ -264,6 +308,57 @@ class PictureMismatch(ValueError):
 
 
 PICK_POLICY='multiscene_pick_once_v1'
+COMPACT_RANK=('\n上一次的回复在输出途中被截断，没有收到。这次只输出上述JSON本身，不要任何解释或表格；'
+              'entry、exit、transition每项不超过30字，选择要求不变。')
+
+
+def ground_with_backup(browser, pool, windows, row):
+    """Ground the picked scene; if watching shows it unusable, ground the backup named in the same pick.
+
+    15 黑虎阿福 11-29: the pick saw catalog text only; both windows of its scene still showed
+    readable text after masking, so no second could stand. Watching every shortlisted window
+    first would cost hours (132 windows); the one pick names a backup instead (user 11-29)."""
+    def one(r):
+        takes=proposed_ranges(r,windows[r['source']])
+        return ground(browser,dict(pool[r['source']],window_ids=list(takes),takes=takes))
+    try:
+        return one(row)
+    except ValueError as exc:
+        backup=row.get('backup')
+        if not backup:raise
+        try:
+            grounded=one(backup)
+        except ValueError as again:
+            raise ValueError(f"{exc}; backup {backup['source']}: {again}") from again
+        primary={k:row[k] for k in ('source','takes','entry','exit','transition')}
+        return dict(grounded,**{k:backup[k] for k in ('source','takes','entry','exit','transition')},
+                    primary_unusable=dict(primary,reason=str(exc)))
+
+
+def backup_rows(browser, pool, windows, rows, report, problems=()):
+    """Rows with each review-rejected scene replaced by its unused backup; None if nothing can change.
+
+    A scene is rejected when the reviewer says so or when check_performances does (17 狂飙吃鱼
+    11-29: ok=true but a required speaking direction missing); its problems start with the id."""
+    reasons={s['reference']:s.get('reason','') for s in report.get('scenes',[]) if s.get('ok') is not True}
+    ids={r['reference'] for r in rows}
+    for text in problems:
+        sid=str(text).split(' ',1)[0]
+        if sid in ids:reasons.setdefault(sid,str(text))
+    out=[];changed=False
+    for r in rows:
+        b=r.get('backup')
+        if r['reference'] not in reasons or not isinstance(b,dict) or 'primary_unusable' in r or b['source']==r['source']:
+            out.append(r);continue
+        try:
+            grounded=ground_with_backup(browser,pool,windows,b)
+        except ValueError as exc:
+            raise ValueError(f"review rejected {r['reference']}: {reasons[r['reference']]}; backup {b['source']}: {exc}") from exc
+        primary={k:r[k] for k in ('source','takes','entry','exit','transition')}
+        out.append(dict(r,**grounded,**{k:b[k] for k in ('source','takes','entry','exit','transition')},
+                        primary_unusable=dict(primary,reason='review: '+reasons[r['reference']])))
+        changed=True
+    return out if changed else None
 
 
 def stop_pick(browser, kind, problems, detail):
@@ -414,12 +509,14 @@ def select(browser, data, feedback):
             'cast_hints填所有故事角色。按外观、窗口文字和moments的时间选具体takes，优先实际有说者和听者的几秒。'
             'scenes每个参考场恰好一行、一个source；同场要用的多个窗口（反应和说话镜头）都写进这一行的takes。回忆可分镜出人，无须多人同框。不同角色不能因为跨场就都留下。编号未知填null，交给画面核验。'
             '返回 {"cast_hints":{"故事角色":"C编号或null"},"scenes":[{"reference":"参考场景ID","source":"素材场景ID","takes":[{"window":"窗口ID","start_s":窗口内秒,"end_s":窗口内秒}],"entry":"开头可见状态",'
-            '"exit":"结尾可见状态","transition":"和上段的衔接，首段写建立关系"}]}。\n'+
+            '"exit":"结尾可见状态","transition":"和上段的衔接，首段写建立关系","backup":{"source":"同段另一个候选素材场景ID","takes":[...],"entry":"...","exit":"...","transition":"..."}}]}。'
+            '每行另给一个backup：本段候选里另一个可用的素材场景，字段同上、同样按上述要求选秒，用同一套cast_hints；主选看片后若画面不可用（如字幕遮不住）就改用它，不会再让你重挑。本段只有一个候选时backup填null。\n'+
             json.dumps(dict(reference=refs,options=options,windows=windows,appearances=scene_pick.appearances(data,shortlisted)),ensure_ascii=False))
+    offered=dict(options)  # the candidates the pick is actually shown per reference scene
     def with_cast_choices(prompt,looks):
         head,body=prompt.split('\n',1)
         payload,end=json.JSONDecoder().raw_decode(body)
-        choices={}
+        choices=offered
         allowed_roles={}
 
         for ref in refs:
@@ -441,57 +538,145 @@ def select(browser, data, feedback):
     looks=browser.sequence_cast_looks=visual_cast_options(browser,data,refs,options,windows)
     if looks:
         prompt=with_cast_choices(prompt,looks)+'\n选其中一个外观可辨方案，在其覆盖的窗口中挑选有互动的秒数。'
+    # 21 薛甄珠吵架 11-29 (user: fill from the picture first, merge only if that fails): a role left
+    # null for lack of timed exchange records was never filled by anyone, so the picture review
+    # found it missing in every unit. The pick now casts it from people registered in the chosen
+    # scenes; who talks to whom is then established on the watched picture.
+    unbound=sorted({r for c in (looks or {}).get('casts',[]) for r,a in c.items() if a is None})
+    if unbound:
+        prompt+=('\ncast里值为null的角色'+str(unbound)+'须补认：从所选素材场景已登记的演员里另找一名演员填进cast_hints，'
+                 '不能是其他角色的演员，也不能与他们在lookalikes同组；所选秒数要有这名演员出现。'
+                 '他和谁说话之后由画面复核确认，不要求moments里有对话记录。所有候选里确实找不到才保持null。')
+    def check_shape(r,reference,label=''):
+        if r.get('source') not in options[reference] or not all(str(r.get(k,'')).strip() for k in ('entry','exit','transition')):
+            raise ValueError('source and visible transition required for '+reference+(' '+label if label else ''))
+        proposed_ranges(r,windows[r['source']])
+    def check_performance(ref,r,hints,name,filled=()):
+        for role,actor in hints.items():
+            if actor is not None and role in ref['roles'] and actor not in pool[r['source']].get('characters',[]):
+                raise ValueError('registered actor not present in every scene of '+role+'（'+name+'）')
+        selected=proposed_ranges(r,windows[r['source']])
+        scoped=[]
+        for w in windows[r['source']]:
+            ranges=selected.get(w['window'])
+            if not ranges:continue
+            scoped.append(dict(w,moments=[m for m in w['moments'] if any(
+                min(b,w['origin']+m['at'][1])-max(a,w['origin']+m['at'][0])>=.3 for a,b in ranges)]))
+        if not any(w['moments'] for w in scoped) and any(w['moments'] for w in windows[r['source']]):
+            raise ValueError(name+' 的所选秒数没有保留已登记的人物动作，按moments选。')
+        # A role filled from the picture is held to presence here; its exchanges are reviewed on screen.
+        strict={role:(None if role in filled else actor) for role,actor in hints.items()}
+        if not supports_performance(scoped,ref,strict):
+            raise ValueError(name+' 的所选秒数缺少所需人物/实际双方互动（'+performance_gap(scoped,ref,strict)+
+                             '）。换成窗口里登记了这对actor、recipient的moments时间。')
+        for role in filled:
+            actor=hints[role]
+            timed=any(w['moments'] for w in windows[r['source']])
+            if role in ref['roles'] and not any(any(actor in m['actors'] for m in w['moments']) if timed else actor in w['actors']
+                                                for w in scoped):
+                raise ValueError(name+' 的所选秒数里没有补认的'+role+'('+actor+')，选他登记出现的秒数')
     def valid(v):
+        # 21 薛甄珠吵架 11-29: one problem per reply let cast, scene_1 and scene_2's backup surface
+        # one repair at a time and used up the repairs. Everything checkable is reported together
+        # (as the sequence review does since INC-20261129-08); only a wrong row layout stops early.
         rows=v['scenes']
         expected=[r['scene_id'] for r in refs]
         if [r['reference'] for r in rows]!=expected:
             raise ValueError('scenes须按参考顺序每场恰好一行（同场多个窗口写进同一行的takes）：期望'+str(expected)+
                              '，实际'+str([r['reference'] for r in rows]))
-        for r in rows:
-            if r['source'] not in options[r['reference']] or not all(str(r.get(k,'')).strip() for k in ('entry','exit','transition')):
-                raise ValueError('source and visible transition required for '+r['reference'])
-            proposed_ranges(r,windows[r['source']])
+        problems=[]
+        def note(check,*args):
+            try:check(*args);return True
+            except ValueError as e:problems.append(str(e));return False
+        shaped=set()   # (row index, '' or 'backup') whose seconds can be checked
+        for i,r in enumerate(rows):
+            if note(check_shape,r,r['reference']):shaped.add((i,''))
+            b=r.get('backup')
+            if b is None:continue
+            if not isinstance(b,dict):problems.append(r['reference']+' 的backup须是对象或null');continue
+            if b.get('source')==r.get('source'):problems.append(r['reference']+' 的backup须是不同于主选的候选场景');continue
+            if note(check_shape,b,r['reference'],'backup'):shaped.add((i,'backup'))
         hints=v.get('cast_hints',{})
-        if not isinstance(hints,dict) or set(hints)!=roles:raise ValueError('map every reference role '+str(sorted(roles)))
-        assigned=[a for a in hints.values() if a is not None]
-        if len(assigned)!=len(set(assigned)):raise ValueError('different recurring roles cannot share one actor')
+        if not isinstance(hints,dict):raise ValueError('cast_hints须是对象，键恰好为参考角色 '+str(sorted(roles)))
+        missing=roles-set(hints)
+        if missing:raise ValueError('cast_hints缺少参考角色 '+str(sorted(missing))+'；键须恰好为 '+str(sorted(roles)))
+        if set(hints)-roles:
+            # 17 狂飙吃鱼 11-29: people seen only in must_see/picture_beats (no performance unit) were
+            # added as keys; nothing downstream reads them, and the old message read as satisfied.
+            hints=v['cast_hints']={r:hints[r] for r in sorted(roles)}
         looks=getattr(browser,'sequence_cast_looks',None)
-        if looks and (any(len(set(g)&set(assigned))>1 for g in looks['lookalikes']) or hints not in looks['casts']):
-            raise ValueError('图库实拍外观比较后，请沿用可区分且有候选的cast方案：'+str(looks['casts']))
-        for role,actor in hints.items():
-            if actor is not None and any(actor not in pool[r['source']].get('characters',[])
-                                       for ref,r in zip(refs,rows) if role in ref['roles']):
-                raise ValueError('registered actor not present in every scene of '+role)
-        for ref,row in zip(refs,rows):
-            selected=proposed_ranges(row,windows[row['source']])
-            scoped=[]
-            for w in windows[row['source']]:
-                ranges=selected.get(w['window'])
-                if not ranges:continue
-                scoped.append(dict(w,moments=[m for m in w['moments'] if any(
-                    min(b,w['origin']+m['at'][1])-max(a,w['origin']+m['at'][0])>=.3 for a,b in ranges)]))
-            if not any(w['moments'] for w in scoped) and any(w['moments'] for w in windows[row['source']]):
-                raise ValueError(ref['scene_id']+' 的所选秒数没有保留已登记的人物动作，按moments选。')
-            if not supports_performance(scoped,ref,hints):
-                raise ValueError(ref['scene_id']+' 的所选秒数缺少所需人物/实际双方互动。按moments的actor、recipient及时间选。')
+        filled=set()
+        if looks:
+            # Bound roles must follow a verified plan; its null roles may be filled from the picture.
+            fits=[c for c in looks['casts'] if all(a is None or hints.get(r)==a for r,a in c.items())]
+            if len(looks['casts'])==1 and not fits:
+                # 21 薛甄珠吵架 11-29: with one verified cast the program has already decided the bound
+                # roles; asking the model to echo them back spent a repair and carried no choice.
+                fits=looks['casts']
+                hints=v['cast_hints']={r:(a if a is not None else hints.get(r)) for r,a in looks['casts'][0].items()}
+            if fits:
+                base=fits[0]
+                for r,a in base.items():
+                    if a is None and hints.get(r) is not None:
+                        if not isinstance(hints[r],str) or hints[r] not in data.get('characters',{}):
+                            problems.append('补认的'+r+'只能填素材库登记的演员编号或null：'+str(hints[r]))
+                            hints[r]=None
+                        else:filled.add(r)
+            else:
+                problems.append('cast_hints里已绑定的角色须沿用visual_cast_options.casts之一，null的角色可补认：'+str(looks['casts']))
+        assigned=[a for a in hints.values() if a is not None]
+        if len(assigned)!=len(set(assigned)):problems.append('different recurring roles cannot share one actor')
+        elif looks and any(len(set(g)&set(assigned))>1 for g in looks['lookalikes']):
+            problems.append('cast_hints里的演员外观无法区分（lookalikes同组）：'+str(assigned))
+        strict={r:(None if r in filled else a) for r,a in hints.items()}
+        for i,(ref,row) in enumerate(zip(refs,rows)):
+            for label,r in (('',row),('backup',row.get('backup'))):
+                if (i,label) in shaped:note(check_performance,ref,r,hints,ref['scene_id']+(' 的backup' if label else ''),filled)
+            if row.get('backup') is None and (i,'') in shaped:
+                spare=[sid for sid in offered[ref['scene_id']] if sid!=row['source'] and all(
+                    a is None or role not in ref['roles'] or a in pool[sid].get('characters',[]) for role,a in hints.items())
+                    and supports_performance(windows[sid],ref,strict)]
+                if spare:problems.append(ref['scene_id']+' 还有能演这套cast的候选'+str(spare)+'，backup须从中选一个（没有时才填null）')
+        if problems:
+            raise ValueError('须同时修正以下全部问题，scenes仍须全部'+str(len(refs))+'场：'+'；'.join(dict.fromkeys(problems)))
         return v
-    choice=browser.d.call('material_scene_sequence_rank_1',prompt,valid)
+    # 17 狂飙吃鱼 11-29: a reused pick reply that fails a sharpened check stopped bare on resume,
+    # while a fresh call gets two repairs; allow the one bounded correction (as at cast_looks).
+    valid.revalidated_protocol_repair=True
+    try:
+        choice=browser.d.call('material_scene_sequence_rank_1',prompt,valid)
+    except ProviderOutputCut as cut:
+        # 17 狂飙吃鱼 11-29: the stream ended mid-JSON (reason "unknown") after the reply had to carry
+        # a backup for each of 7 units. Resending the same request is refused and cut alike; one
+        # shorter request (JSON only, terse descriptions) is a different request. Cut again: stop.
+        write_json(browser.root/'sequence_rank_output_cut.json',dict(call_id=cut.call_id,partial=cut.partial[-2000:]))
+        choice=browser.d.call('material_scene_sequence_rank_1_compact',prompt+COMPACT_RANK,valid)
     rows=choice['scenes']
     attempt=[(r['source'],r['takes']) for r in rows]
     try:
         for r in rows:
-            sid=r['source']
-            takes=proposed_ranges(r,windows[sid])
-            r.update(ground(browser,dict(pool[sid],window_ids=list(takes),takes=takes)))
-        plan=compose(rows)
-        plan['cast_hints']=choice.get('cast_hints',{})
+            r.update(ground_with_backup(browser,pool,windows,r))
         looks_by_code=scene_pick.appearances(data,shortlisted)
-        plan['transition_review']=review_sequence(browser,rows,refs,1,choice['cast_hints'],looks_by_code)
+        def perform(index,current):
+            plan=compose(current)
+            plan['cast_hints']=choice.get('cast_hints',{})
+            plan['transition_review']=review_sequence(browser,current,refs,index,choice['cast_hints'],looks_by_code)
+            return plan
+        try:
+            plan=perform(1,rows)
+        except PictureMismatch as first:
+            # The pick was told its backup is used whenever the watched picture proves unusable;
+            # the sequence review is that discovery too (15 黑虎阿福 11-29). One swap, no second pick.
+            swapped=backup_rows(browser,pool,windows,rows,first.report,first.problems)
+            if swapped is None:raise
+            rows=swapped
+            attempt=[(r['source'],r['takes']) for r in rows]
+            plan=perform(2,rows)
     except ValueError as exc:
         # Picture review, grounding or source reuse failed: stop with the evidence; no second pick.
         mismatch=isinstance(exc,PictureMismatch)
         detail=dict(references=[r['scene_id'] for r in refs],choice=choice,
-                    windows={r['source']:windows[r['source']] for r in rows})
+                    windows={sid:windows[sid] for r in rows for sid in [r['source'],(r.get('backup') or {}).get('source')] if sid})
         if mismatch:detail.update(review=exc.report,clips=exc.clips,video=exc.video)
         stop_pick(browser,'picture_mismatch' if mismatch else 'grounding',exc.problems if mismatch else [str(exc)],detail)
     group_units(plan,refs)
@@ -507,20 +692,29 @@ def ground(browser,scene):
     for wid in ids:
         if wid not in browser.visual:browser.watch(wid)
     audit=browser.audit_continuity(ids)
-    options=[]
+    options=[];audited=[]
     for g in (audit or {}).get('result',{}).get('groups',[]):
         gid='cg_'+json_sha(dict(media_sha256=audit['media_sha256'],group=g))[:16]
         part=browser.grounded_candidate(dict(scene_group_id=gid,limitations='',window_ids=list(browser.usable_group_windows(g))))
-        spans=[]
+        spans=[];whole=[]
         for seg in part['usable_segments']:
             a=max(seg['source_start_s'],scene['source_start_s']);b=min(seg['source_end_s'],scene['source_end_s'])
+            if b-a>=.3:whole.append(dict(seg,source_sha256=browser.by_id[seg['window_id']]['source_sha256'],source_start_s=a,source_end_s=b))
             for lower,upper in scene['takes'].get(seg['window_id'],[]):
                 start,end=max(a,lower),min(b,upper)
                 if end-start>=.3:spans.append(dict(seg,source_sha256=browser.by_id[seg['window_id']]['source_sha256'],source_start_s=start,source_end_s=end))
         if spans:options.append((sum(s['source_end_s']-s['source_start_s'] for s in spans),gid,spans))
+        if whole:audited.append((sum(s['source_end_s']-s['source_start_s'] for s in whole),gid,whole))
+    replaced=False
+    if not options and audited:
+        # The pick saw only catalog text; its seconds may fall where the continuity review cut
+        # the scene (13 自己吓自己 11-29: title and group-photo seconds). Keep the chosen scene and
+        # use its reviewed seconds instead (user 11-29); the picture review still judges them.
+        options,replaced=audited,True
     if not options:raise ValueError('no independently observed footage for '+scene['scene_id'])
     _,gid,spans=max(options,key=lambda o:o[0])
-    return dict(scene_group_id=gid,usable_segments=spans,window_ids=list(dict.fromkeys(s['window_id'] for s in spans)))
+    return dict(scene_group_id=gid,usable_segments=spans,window_ids=list(dict.fromkeys(s['window_id'] for s in spans)),
+                **({'takes_replaced_by_reviewed_seconds':True} if replaced else {}))
 
 
 def compose(rows):
@@ -618,18 +812,24 @@ def review_sequence(browser, rows, refs, index, hints, appearances):
                 raise ValueError('通过的场需提供people与exchanges数组，数组元素为证据对象')
         if [s.get('reference') for s in v['scenes']]!=[r['scene_id'] for r in refs]:
             raise ValueError('scenes须按参考顺序各一条：'+str([r['scene_id'] for r in refs]))
+        # 不烧心 11-21: at_s 19 on a 16 s clip turned a passed scene into "nobody there"
+        # and forced a whole new pick. A wrong clock is a reply-format error.
+        # 17 狂飙吃鱼 11-29: one scene and one dimension per message spent all three tries
+        # (REF labels, then a reply with one scene, then joins); report every problem at once.
+        problems=[]
         for scene in v['scenes']:
-            # 不烧心 11-21: at_s 19 on a 16 s clip turned a passed scene into "nobody there"
-            # and forced a whole new pick. A wrong clock is a reply-format error.
             bad=[row for k in ('people','exchanges') for row in (scene[k] if scene['ok'] else [])
                  if not clip_point(row,scene['reference'],clips)]
             if bad:
-                raise ValueError('people和exchanges的clip须是本场标签，at_s是该标签左上时钟的秒数（不小于0且小于时长），evidence不能为空。'
+                problems.append(scene['reference']+'：people和exchanges的clip须是本场S标签（不能填REF），at_s是该标签左上时钟的秒数（不小于0且小于时长），evidence不能为空。'
                     '本场各标签时长（秒）：'+json.dumps({k:c['duration'] for k,c in clips.items() if c['reference']==scene['reference']})+
-                    '；不合格条目：'+json.dumps(bad,ensure_ascii=False)[:800])
-        if [c['to'] for c in v['joins']]!=[r['scene_id'] for r in refs[1:]] or any(
-                type(c.get('ok')) is not bool or not c.get('evidence') for c in v['joins']):
-            raise ValueError('review every join in order with actual evidence')
+                    '；不合格条目：'+json.dumps(bad,ensure_ascii=False)[:500])
+        expected=[r['scene_id'] for r in refs[1:]]
+        got=[c.get('to') if isinstance(c,dict) else None for c in v['joins']]
+        if got!=expected or any(not isinstance(c,dict) or type(c.get('ok')) is not bool or not c.get('evidence') for c in v['joins']):
+            problems.append('joins须按顺序各一条，to依次为'+json.dumps(expected,ensure_ascii=False)+'，实际为'+
+                            json.dumps(got,ensure_ascii=False)[:300]+'；每条要布尔ok和非空evidence')
+        if problems:raise ValueError('须同时修正以下全部问题，scenes仍须全部'+str(len(refs))+'场：'+'；'.join(problems))
         return v
     contracts=[]
     previous=set()
@@ -647,15 +847,24 @@ def review_sequence(browser, rows, refs, index, hints, appearances):
         '按实际画面辨认演员。已知编号用编号，未知演员自取全片一致的ID。不同角色须不同演员，同一角色再次登场须同一演员。'
         '检查本段谁向谁说、谁听、相邻段谁留下、谁换进来。两个人刚好都出现不能说明有交流；可以用正反打、朝向、指示和反应建立关系。'
         '画外音不要求说者动嘴，回忆按picture_beats核对先后，不要求所有人同框。角色对不上、实际无法辨认或缺少关键互动就写ok=false，并指出哪段缺什么。'
-        'people每个需要的角色一条，exchanges写能辨认的说者actor与听者actor的方向，每种实际方向一条。at_s是所报clip左上显示的本段秒数。'
+        'people每个需要的角色一条，exchanges写能辨认的说者actor与听者actor的方向，每种实际方向一条。clip只能填本场的S标签（REF是参考对照，不能作为clip），at_s是所报clip左上显示的本段秒数且小于该标签时长。'
         '返回 {"scenes":[{"reference":"参考ID","ok":true,"reason":"可见依据或缺口","people":[{"role":"参考角色","actor":"演员ID","clip":"标签","at_s":1,"evidence":"外观及动作"}],'
         '"exchanges":[{"speaker":"演员ID","listener":"演员ID","clip":"标签","at_s":1,"evidence":"可见交流"}]}],"joins":[{"to":"下一段参考ID","ok":true,"evidence":"两段具体交接"}]}。\n'
         +json.dumps(dict(reference=contracts,cast=hints,appearance={c:appearances.get(c,'') for c in hints.values() if c},clips=clips),ensure_ascii=False))
+    if any(a is None for a in hints.values()):
+        # 21 薛甄珠吵架 11-29: "null" was read as "this role was cut" and the unit passed without it.
+        prompt=prompt.replace('\n',('cast里值为null的角色还没定演员，不是被删掉：在保留画面里为他认出一名其他角色之外的可辨演员，'
+                                    '填进people，演员ID用登记编号或自取全片一致的ID；画面里确实没有时写ok=false并说明缺谁。\n'),1)
     report=browser.d.call('material_scene_sequence_join_'+str(index),prompt,valid,str(output))
     problems=check_performances(report,refs,clips,hints)
     problems.extend(str(c['evidence']) for c in report['joins'] if not c['ok'])
     write_json(folder/'review.json',dict(report,clips=clips,problems=problems))
     if problems:raise PictureMismatch(problems,report,clips,output)
+    # A role left null is cast by whoever the review found playing it, when that is a library code.
+    for scene in report['scenes']:
+        for person in scene.get('people',[]):
+            if hints.get(person.get('role'),0) is None and person.get('actor') in appearances:
+                hints[person['role']]=person['actor']
     for scene,row in zip(report['scenes'],rows):
         row['performance_review']=dict(scene, clips={k:v for k,v in clips.items() if v['reference']==row['reference']})
     return report['joins']

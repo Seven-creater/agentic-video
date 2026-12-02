@@ -1,5 +1,52 @@
 # Agentic Video
 
+给一段参考视频、一份带人物和起止帧的原声台词表，以及动画素材目录，Agent 从全库选出能用的场景，按原声剪出新片。制作时由一个模型决定选什么、怎么切、要不要复看和何时交付。默认走 GLM，也可选 GPT-6 Luna。Qwen 在成片冻结后独立评分。
+
+## 从哪里读代码
+
+```text
+app/                       → src/omni_story/app（可安装的 Python 包）
+├── domain/                素材目录、人物绑定、源帧边界、对白时间轴
+├── application/
+│   ├── usecases/          从参考理解、全库选材到剪辑和冻结
+│   ├── agents/            单模型剪辑循环、版本和停止判断
+│   ├── tools/             工具菜单、参数、局部看片与逐调用回执
+│   └── prompts/           参考理解、选材与对白剪辑约定
+├── infrastructure/        模型网关、SQLite 预算、FFmpeg 和音频时钟
+├── presentation/cli.py    命令行入口
+├── composition.py         为一次制作装配模型与请求预算
+└── worker.py              远端模型请求执行入口
+
+knowledge/                 素材筛选和剪辑知识卡
+eval/                      历史剪表回放、评测口径与十条基线成绩
+tests/agent/               工具、续跑、时间轴和端到端离线回归
+docs/                      设计演化、故障记录与部署方法
+```
+
+阅读一条真实调用链，可以从 [produce](src/omni_story/app/application/usecases/produce.py) 进入 [选材](src/omni_story/app/application/usecases/selection.py)，再看 [剪辑 loop](src/omni_story/app/application/agents/dialogue_editor.py) 如何依靠带调用 ID 的回执决定下一步。素材知识卡在 [craft_knowledge](src/omni_story/library/craft_knowledge)，已安装包也能读取。
+
+## 运行一条参考
+
+安装 Python 3.10+、FFmpeg 和 FFprobe。在仓库根目录安装对白制作依赖。
+
+```bash
+python -m pip install -e '.[dialogue,test]'
+omni-video-agent produce --help
+omni-video-agent produce --provider glm \
+  --reference-video reference.mp4 --clock clock.json \
+  --catalog catalog.json --audio original.m4a --run runs/demo
+```
+
+`clock.json` 使用 30 fps，包含 `fps`、`total_frames`、原声音频流的 `audio_sha256` 和 `lines`。每句包含 `role`、`text`、左闭右开的帧区间 `out`。已有参考理解时，用 `--reference-state reference-state.json` 替换 `--reference-video` 和 `--clock`，这也是十条对照沿用的输入口径。需要单测剪辑时，用一个或多个 `--source-clip clip.mp4` 替换 `--catalog`。模型接入、素材字段和会话文件见 [架构与运行](docs/ARCHITECTURE.md)。
+
+`freeze.json` 记录成片位置、指纹或报缺状态。`ledger/` 保留模型请求回执，`runs/G11-after/` 保留剪辑版本。原命令重进同一目录可续跑。看片结果与制作稳定性分开统计。[冻结后评测与历史结果](eval/README.md)
+
+旧主分支归档在 [archive/main-before-layered-agent-20261203](https://github.com/Seven-creater/agentic-video/tree/archive/main-before-layered-agent-20261203)。[回滚操作](docs/ARCHITECTURE.md#版本与回滚)
+
+<details>
+<summary>已有工作流、旧入口与安装说明</summary>
+
+
 从热点或自选参考视频出发，在已有素材库中创作新的短视频：理解参考的表达方式，检索可用画面，规划人物、镜头和对白，生成配音，完成粗剪、精剪与字幕。
 
 素材不必讲述与参考相同的原故事。系统复用真实人物、动作和场景，通过新的组合与 TTS 表达参考的主旨。动作、反应、细节和环境镜头也参与叙事。
@@ -22,6 +69,38 @@ flowchart LR
     P --> D[按需TTS与实长粗剪]
     D --> F[视觉叙事精剪]
     F --> O[最终字幕、实际声画审核与输出]
+```
+
+## 先选画面，再写对白
+
+需要让素材决定对白和结尾时，可用以下入口。Agent 分页比较全库场景，实看入围镜头，然后剪一条无声片。静音复看发现人物关系、互动或转折不清楚时，会补看新的源镜头。配音只覆盖最后选用的剪点。三轮后仍有误读时，会用已看过的素材再做一次段落取舍，按同一标准复看并保留未通过项。
+
+```bash
+python -m omni_story.agent.visual_story \
+  --reference "$REFERENCE" --library "$LIBRARY" --server "$SERVER_CONFIG" \
+  --run "$RUN_DIR" --intent "写下要保留的主要关系，以及哪些段落可以省"
+```
+
+同一委托、参考和素材库可用原命令续跑。运行目录的 `selected-picture.json` 保存每轮补选与盲看记录，`visual-story-result.json` 给出视频路径和逐句配音时间。
+
+## 已选场景的对白剪辑循环
+
+从已完成的 `visual_story` 会话开始。第一阶段锁定音轨，第二阶段允许按实际配音长度改台词、声画剪点和停顿。两个阶段均限于原场景已看过的源画面，每个候选都实渲染，并分别静音、带声审看。重进同一运行目录可读取已完成的模型、语音及渲染回执。
+
+```bash
+python -m omni_story.agent.edit_loop --parent "$VISUAL_STORY_RUN" --run "$EDIT_RUN" --rounds 2
+python -m omni_story.agent.edit_loop_eval --run "$EDIT_RUN" --server "$SERVER_CONFIG" --per-round
+python -m omni_story.agent.edit_loop_export --result "$EDIT_RUN/result.json" --out "$DELIVERY" --font "$CJK_FONT"
+```
+
+`result.json` 保存原版、循环内选中的两版、每轮修改和用量。`audit/result.json` 和 `audit/per-round.json` 保存独立换序结果。双顺序不一致时保留分歧，由创作者看片。需要区分反馈与多次尝试的作用时，运行 `python -m omni_story.agent.edit_loop_controls --parent "$VISUAL_STORY_RUN" --run "$EDIT_RUN"`。这会另外计费，固定音轨组独立试剪相同次数，放开对白组只试一次。
+
+要保留参考剧本时，选择 `--follow-reference`。编辑先从父会话读取原参考和带时间的逐句转写，按原顺序保留连续段落，再按实际发声时长排画面。提供 `--dialogue-sheet` 时，文件须绑定参考 SHA-256，逐行列出原句编号、说者、核对后的原话和配词。两个音轨共用剪点，剪辑和复看都无权改动锁定文本。
+
+```bash
+python -m omni_story.agent.edit_loop --parent "$VISUAL_STORY_RUN" --run "$PASSAGE_RUN" \
+    --follow-reference --intent "$DIRECTOR_NOTE" --through "$LAST_ORIGINAL_LINE" \
+    --dialogue-sheet "$CHECKED_SCRIPT"
 ```
 
 ## 安装
@@ -119,3 +198,5 @@ python -m pip wheel . --no-deps --wheel-dir dist
 ```
 
 四个公开入口：`omni-hot-video`、`omni-server`、`omni-visual-library`、`omni-audio`。源码位于 `src/omni_story`，模型决策与本地执行分开，媒体和请求记录保存在仓库外的运行目录。
+
+</details>

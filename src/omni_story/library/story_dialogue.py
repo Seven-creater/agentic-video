@@ -214,7 +214,28 @@ def preset_voice(story, service, voice_bindings, role, actor_id, failures, gende
     story.state.set_artifact('preset_voice_fallback',dict(role=role,actor_id=actor_id,voice=voice,
         gender=gender or 'unclear',failures=failures))
 
+CUT_RETRY_NOTE=('\n上一次的回复在输出途中被服务商截断，没有收到。这次只输出要求的JSON本身，不要解释、表格或总结；'
+                '各说明、证据字段尽量简短（每项不超过40字），其余要求不变。')
+# Stages that already answer a cut their own way (drop the cut material / a compact pick).
+OWN_CUT_HANDLING=('material_scene_browser_decide','material_scene_sequence_rank')
+
+
 class StoryDialogue(Discovery):
+    def call(self, name, prompt, validate, media=None, *, image=False):
+        """A text reply the provider cut mid-stream is asked once more, shorter (18 粉色娇嫩 11-29).
+
+        The identical request cannot be resent and would be cut alike; a JSON-only request with
+        terse fields is a different request. Same validator; a second cut stops as before."""
+        from .state import ProviderOutputCut
+        try:
+            return super().call(name, prompt, validate, media, image=image)
+        except ProviderOutputCut as cut:
+            if media is not None or name.endswith('_cutretry') or name.startswith(OWN_CUT_HANDLING):
+                raise
+            self.state.set_artifact('provider_output_cut_retry',
+                                    dict(stage=name, call_id=cut.call_id, partial=str(cut.partial)[-1500:]))
+            return super().call(name+'_cutretry', prompt+CUT_RETRY_NOTE, validate, None, image=image)
+
     def __init__(self, route):
         super().__init__(route)
         self.contract = reference_story.make_contract(

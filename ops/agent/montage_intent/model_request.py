@@ -1,0 +1,1 @@
+../../../src/omni_story/app/infrastructure/model_gateway.py
