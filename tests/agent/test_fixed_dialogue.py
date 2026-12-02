@@ -127,8 +127,18 @@ def test_patch_rejected_first_draft_without_resending_video(tmp_path):
     s["cuts"] = []
     s["revision"] = 0
     proposals = [
-        ("assemble", {"cuts": [{"source": "a", "start": 0, "end": 49}]}),
-        ("patch_submission", {"revision": 1, "changes": [{"row": 1, "end": 50}]}),
+        (
+            "assemble",
+            {
+                "cuts": [
+                    {"source": "a", "source_start_frame": 0, "output_end_frame": 49}
+                ]
+            },
+        ),
+        (
+            "patch_submission",
+            {"revision": 1, "changes": [{"row": 1, "output_end_frame": 50}]},
+        ),
     ]
     media = []
 
@@ -164,7 +174,11 @@ def test_patch_rejected_first_draft_without_resending_video(tmp_path):
         media=["video"],
         text_only_repairs=True,
     )
-    assert n == "assemble" and a["cuts"][0]["end"] == 50 and media == [["video"], ()]
+    assert (
+        n == "assemble"
+        and a["cuts"][0]["output_end_frame"] == 50
+        and media == [["video"], ()]
+    )
 
 
 def test_read_only_search_evidence():
@@ -195,7 +209,18 @@ def test_crash_between_effect_and_commit_resumes_without_second_dispatch(
     def act(g, key, prompt, schemas, verify, *args, **kwargs):
         name = "identify_reference" if not actions else "stop"
         payload = (
-            {"scenes": ["conversation"], "turn": "turn", "speakers": ["x", "y"]}
+            {
+                "scenes": [
+                    {
+                        "place": "room",
+                        "participants": ["x", "y"],
+                        "first_line": 1,
+                        "last_line": 2,
+                    }
+                ],
+                "turn": "turn",
+                "speakers": ["x", "y"],
+            }
             if not actions
             else {"status": "incomplete", "reason": "missing partner"}
         )
@@ -257,3 +282,59 @@ def test_batch_keeps_each_call_id_and_evidence_order():
         None, s, I, SNAP, "record_source", {"scene": "角色外观", "windows": []}
     )
     assert s["watch"]["range"] == [50, 80]
+
+
+def test_audio_anchor_free_split_and_explicit_loop():
+    from fixed_dialogue_timeline import anchors, from_audio_anchors
+
+    assert anchors(LINES, 50) == {"L1": 20, "before-L2": 24, "L2": 45, "END": 50}
+    args = {
+        "groups": [
+            {
+                "until": "L1",
+                "takes": [
+                    {"source": "a", "source_start_frame": 96, "play_frames": 4},
+                    {"source": "a", "source_start_frame": 20},
+                ],
+            },
+            {
+                "until": "END",
+                "takes": [
+                    {
+                        "source": "a",
+                        "source_start_frame": 90,
+                        "repeat_period_frames": 10,
+                    }
+                ],
+            },
+        ]
+    }
+    proposal = from_audio_anchors(args, SOURCES, LINES, 50)
+    assert [r["end"] for r in proposal["cuts"]] == [4, 20, 30, 40, 50]
+    assert [r["start"] for r in proposal["cuts"]] == [96, 20, 90, 90, 90]
+    args["groups"][1]["takes"][0]["source_start_frame"] = 99
+    with pytest.raises(Rejected):
+        from_audio_anchors(args, SOURCES, LINES, 50)
+
+
+def test_prepared_media_restored_without_rerender(tmp_path, monkeypatch):
+    from fixed_dialogue_media import cached_film
+
+    replace = Path.replace
+    calls = []
+
+    def interrupt(self, target):
+        if self.name.endswith(".prepared.mp4"):
+            raise OSError("power loss")
+        return replace(self, target)
+
+    def produce(path):
+        calls.append(1)
+        path.write_bytes(b"sample")
+
+    monkeypatch.setattr(Path, "replace", interrupt)
+    with pytest.raises(OSError):
+        cached_film(tmp_path, "test", "test", produce)
+    monkeypatch.setattr(Path, "replace", replace)
+    assert cached_film(tmp_path, "test", "test", produce).read_bytes() == b"sample"
+    assert calls == [1]

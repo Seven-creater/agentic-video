@@ -30,8 +30,90 @@ def fail(field, reason):
 
 def segments(sources):
     return array(
-        obj(source={"type": "string", "enum": list(sources)}, start=FRAME, end=POS)
+        obj(
+            source={"type": "string", "enum": list(sources)},
+            source_start_frame={**FRAME, "description": "源片的绝对入帧"},
+            output_end_frame={
+                **POS,
+                "description": "成片时间轴的绝对出帧，禁止填源片出帧",
+            },
+        )
     )
+
+
+def anchors(lines, total):
+    marks = {f"L{n}": line["out"][1] for n, line in enumerate(lines, 1)}
+    for n, line in enumerate(lines, 1):
+        if line["out"][0] and (n == 1 or line["out"][0] > lines[n - 2]["out"][1]):
+            marks[f"before-L{n}"] = line["out"][0]
+    marks["END"] = total
+    return marks
+
+
+def audio_assembly(sources, lines, total):
+    marks = anchors(lines, total)
+    take = obj(
+        source={"type": "string", "enum": list(sources)}, source_start_frame=FRAME
+    )
+    take["properties"]["play_frames"] = POS
+    take["properties"]["repeat_period_frames"] = POS
+    return fn(
+        "assemble_on_audio",
+        "按原声锚点快速做完整首剪。每组 from 自动承接上一组，until 填一个更晚的锚点，末组到 END。"
+        "可跨过任意中间锚点。每个 take 由你指定素材和源起帧，组末 take 省略 play_frames 则自动剪到该锚点；"
+        "要复用确实适合循环的说话近景可显式给 repeat_period_frames。原声不变。",
+        {
+            "groups": array(
+                obj(until={"type": "string", "enum": list(marks)}, takes=array(take))
+            )
+        },
+    )
+
+
+def from_audio_anchors(args, sources, lines, total):
+    marks = anchors(lines, total)
+    pos = 0
+    cuts = []
+    for n, g in enumerate(args["groups"]):
+        end = marks[g["until"]]
+        if end <= pos:
+            fail(["groups", n, "until"], f"锚点需晚于当前成片帧 {pos}")
+        for j, t in enumerate(g["takes"]):
+            field = ["groups", n, "takes", j]
+            remaining = end - pos
+            length = t.get("play_frames", remaining)
+            if "play_frames" not in t and j != len(g["takes"]) - 1:
+                fail(
+                    field + ["play_frames"], f"仅组尾可省刀长；组内还剩 {remaining} 帧"
+                )
+            if length > remaining or length <= 0:
+                fail(
+                    field + ["play_frames"],
+                    f"本组剩余 {remaining} 帧，请填 1..{remaining} 或组尾省略",
+                )
+            period = t.get("repeat_period_frames", length)
+            src = t["source_start_frame"]
+            available = sources[t["source"]]["frames"] - src
+            if min(period, length) > available:
+                fail(
+                    field + ["source_start_frame"],
+                    f"源起帧 {src} 后只剩 {available} 帧，需 {min(period, length)} 帧，换源入点或拆刀",
+                )
+            while length:
+                dur = min(period, length)
+                pos += dur
+                cuts.append({"source": t["source"], "start": src, "end": pos})
+                length -= dur
+                if len(cuts) > 200:
+                    fail(field, "展开超过200刀，请使用较长可复用近景")
+        if pos != end:
+            fail(
+                ["groups", n, "takes"],
+                f"还差{end - pos}帧，末刀可省 play_frames 自动铺至锚点",
+            )
+    if pos != total:
+        fail(["groups", -1, "until"], f"最后一组应铺至END，仍缺{total - pos}帧")
+    return {"cuts": cuts}
 
 
 def timeline_tools(state, sources):
@@ -40,7 +122,7 @@ def timeline_tools(state, sources):
         return [
             fn(
                 "assemble",
-                "一次排整场。每刀 start 是源起帧，end 是该刀成片绝对出帧。成片从0起无空洞，出帧不含。允许一句多刀、一刀多句。",
+                "一次排整场。每刀 source_start_frame 是源起帧，output_end_frame 是该刀成片绝对出帧。成片从0起无空洞，出帧不含。允许一句多刀、一刀多句。",
                 {"cuts": rows},
             )
         ]
@@ -49,7 +131,7 @@ def timeline_tools(state, sources):
     return [
         fn(
             "patch_cuts",
-            "原子替换指定镜头ID区间，可拆刀、合刀、移动中间切点。每组最后的end沿用被替换范围的成片出帧；改共享切点请把相邻两刀作为一组。只提交变动。",
+            "原子替换指定镜头ID区间，可拆刀、合刀、移动中间切点。每组最后的output_end_frame沿用被替换范围的成片出帧；改共享切点请把相邻两刀作为一组。只提交变动。",
             {"base": base, "edits": edits, "validate_only": {"type": "boolean"}},
             optional=("validate_only",),
         ),
@@ -71,16 +153,19 @@ def validate_rows(rows, start, end, sources):
     for i, row in enumerate(rows):
         duration = row["end"] - pos
         if duration <= 0:
-            fail(["cuts", i, "end"], f"成片出帧必须超过 {pos}")
+            fail(["cuts", i, "output_end_frame"], f"成片出帧必须超过 {pos}")
         maximum = sources[row["source"]]["frames"] - duration
         if not 0 <= row["start"] <= maximum:
             fail(
-                ["cuts", i, "start"],
+                ["cuts", i, "source_start_frame"],
                 f"源起帧合法 0..{maximum}，刀长 {duration}；不足可拆刀",
             )
         pos = row["end"]
     if pos != end:
-        fail(["cuts", -1, "end"], f"该范围的最后成片出帧必须为 {end}，收到 {pos}")
+        fail(
+            ["cuts", -1, "output_end_frame"],
+            f"该范围的最后成片出帧必须为 {end}，收到 {pos}",
+        )
 
 
 def scopes(ranges):
@@ -102,6 +187,19 @@ def subtract(ranges, start, end):
     ]
 
 
+def picture_rows(rows):
+    return [
+        {
+            "source": row["source"],
+            "start": row["source_start_frame"],
+            "end": row["output_end_frame"],
+        }
+        if "source_start_frame" in row
+        else row
+        for row in rows
+    ]
+
+
 def edit_picture(state, name, args, sources, total, lines):
     cuts = state["cuts"]
     ver = state["revision"] + 1
@@ -110,8 +208,9 @@ def edit_picture(state, name, args, sources, total, lines):
     if name == "assemble":
         if cuts:
             fail(["cuts"], "已有剪表，请按镜头ID局改")
-        validate_rows(args["cuts"], 0, total, sources)
-        return [dict(row, id=f"v{ver}-{n}") for n, row in enumerate(args["cuts"], 1)], [
+        rows = picture_rows(args["cuts"])
+        validate_rows(rows, 0, total, sources)
+        return [dict(row, id=f"v{ver}-{n}") for n, row in enumerate(rows, 1)], [
             [0, total]
         ]
     ids = [row["id"] for row in cuts]
@@ -132,7 +231,7 @@ def edit_picture(state, name, args, sources, total, lines):
     else:
         for group in args["edits"]:
             a, b = index(group["first"]), index(group["last"])
-            proposed.append((a, b, group["cuts"]))
+            proposed.append((a, b, picture_rows(group["cuts"])))
     result = deepcopy(cuts)
     previous = len(cuts)
     for a, b, rows in sorted(proposed, key=lambda v: v[0], reverse=True):

@@ -19,9 +19,12 @@ from fixed_dialogue_timeline import (
     FRAME,
     POS,
     TEXT,
+    anchors,
     array,
+    audio_assembly,
     edit_picture,
     fail,
+    from_audio_anchors,
     mapping,
     obj,
     subtract,
@@ -48,7 +51,13 @@ STOP = fn(
 CAPTURE = fn(
     "identify_reference",
     "按连续时空和对话关系归纳叙事场景。近景、反打或换景别仍可属于同一场。记录人物连续、对白顺序和转折。按给定分句逐个写实际发言者的角色名。",
-    {"scenes": array(TEXT), "turn": TEXT, "speakers": array(TEXT)},
+    {
+        "scenes": array(
+            obj(place=TEXT, participants=array(TEXT), first_line=POS, last_line=POS)
+        ),
+        "turn": TEXT,
+        "speakers": array(TEXT),
+    },
 )
 OBSERVE = fn(
     "record_source",
@@ -104,6 +113,20 @@ def read_action(name, value, s, inputs):
     total = inputs["total"]
     if name == "identify_reference" and len(value["speakers"]) != len(inputs["lines"]):
         fail(["speakers"], f"时钟有{len(inputs['lines'])}句，请逐句提供发言者")
+    if name == "identify_reference":
+        next_line = 1
+        for n, scene in enumerate(value["scenes"]):
+            a, b = scene["first_line"], scene["last_line"]
+            if a != next_line or b < a or b > len(value["speakers"]):
+                fail(["scenes", n], "按叙事场次连续覆盖对白序号，每句归属一场")
+            if not set(value["speakers"][a - 1 : b]).issubset(scene["participants"]):
+                fail(
+                    ["scenes", n, "participants"],
+                    "该场应包含对应台词的发言人，沿用 speakers 中的角色名",
+                )
+            next_line = b + 1
+        if next_line != len(value["speakers"]) + 1:
+            fail(["scenes"], "场次应覆盖所有对白")
     if name == "record_source":
         a, b = s["watch"]["range"]
         for i, w in enumerate(value["windows"]):
@@ -198,6 +221,8 @@ def menu(s, inputs, options):
             )
         )
     if s["cast"]:
+        if not s["cuts"]:
+            tools.append(audio_assembly(sources, inputs["lines"], inputs["total"]))
         tools.extend(timeline_tools(s, sources))
     if s["cuts"]:
         tools.append(
@@ -216,7 +241,18 @@ def model_input(root, s, i, snap):
         ref = excerpt(root, Path(i["reference"]), i["reference_sha"], 0, i["total"])
         return (
             "附件是待复刻参考。从画面和声音认出场景、人物、说话立场和梗，台词一律沿用参考的实际声音。"
-            "以下自动听写仅定位，可能有错别字。\n" + compact(i["lines"]),
+            f"时长{i['total'] / 30:.2f}秒，共{len(i['lines'])}段。每段按序返回一个发言人；相邻段可以是同一个人。正反打仍算同场。"
+            "以下时间单位为秒，自动听写可能有错别字。\n"
+            + compact(
+                [
+                    {
+                        "line": j,
+                        "seconds": [round(t / 30, 3) for t in row["out"]],
+                        "rough_asr": row["asr_text"],
+                    }
+                    for j, row in enumerate(i["lines"], 1)
+                ]
+            ),
             [ref],
         )
     if watch:
@@ -267,6 +303,7 @@ def model_input(root, s, i, snap):
         "fixed_lines": i["lines"],
         "total": i["total"],
         "fps": 30,
+        "audio_anchor_output_frames": anchors(i["lines"], i["total"]),
         "sources": sources,
         "cast": s["cast"],
         "source_observations": [
@@ -295,7 +332,7 @@ def model_input(root, s, i, snap):
         "你是唯一导演，用授权素材复刻原参考的完整对白。声音、台词、问答顺序和总长固定，剪画面以适配原音。"
         "自行决定演员和每一刀，优先让说者可辨。素材有限，可复用稳定讲话镜头、用听者作短反应；避免明显动作重播。"
         "每次决定一个工具，必要时分批改不同镜头。先确定素材，再锁定角色，首剪一次排好；可看源片与带声成片、只改问题镜头或报缺停止。"
-        "时间均为30fps、出点不含；ASR可能误听但音轨永远来自参考。工具返回的文字命中不可充当源片观察。"
+        "首剪优先用assemble_on_audio，将画面铺到原声锚点，组末刀长可由工具算准；精确自由剪仍可用assemble。时间均为30fps、出点不含；ASR可能误听但音轨永远来自参考。工具返回的文字命中不可充当源片观察。"
         "没有语义问题时及时停止。不需为了调用工具而调用。\n" + compact(current),
         [],
     )
@@ -367,7 +404,10 @@ def apply_action(root, s, i, snap, name, args):
         else:
             s["watch"]["movie_sha"] = s["movie"]["sha"]
         return s["watch"]
-    elif name in ("assemble", "patch_cuts", "slip_cuts"):
+    elif name in ("assemble", "assemble_on_audio", "patch_cuts", "slip_cuts"):
+        if name == "assemble_on_audio":
+            args = from_audio_anchors(args, i["sources"], i["lines"], i["total"])
+            name = "assemble"
         cuts, pending = edit_picture(
             s, name, args, i["sources"], i["total"], i["lines"]
         )
@@ -566,6 +606,9 @@ def run(config, root):
         schemas = menu(s, i, opts)
 
         def verify(name, args, current=s):
+            if name == "assemble_on_audio":
+                args = from_audio_anchors(args, i["sources"], i["lines"], i["total"])
+                name = "assemble"
             if name in ("assemble", "patch_cuts", "slip_cuts"):
                 edit_picture(current, name, args, i["sources"], i["total"], i["lines"])
             else:
