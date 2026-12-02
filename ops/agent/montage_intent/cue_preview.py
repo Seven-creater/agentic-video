@@ -1,9 +1,10 @@
 """Bounded source and rendered evidence, with the actual output frame coordinates."""
 
 from pathlib import Path
-from PIL import Image, ImageDraw
-from media_tools import FPS, ff, inspect, sha
+
 from dialogue_loop import indexed_frames
+from media_tools import FPS, ff, inspect, sha
+from PIL import Image, ImageDraw
 
 
 def source_overview(folder, sources):
@@ -92,6 +93,7 @@ def review_media(movie, lines, cues, folder):
 def cue_board(movie, lines, path):
     """One actual composed frame per numbered utterance; this proves picture sampling only."""
     import math
+
     from dialogue_loop import board
 
     indices = [(line["out"][0] + line["out"][1] - 1) // 2 for line in lines]

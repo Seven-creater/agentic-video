@@ -1,12 +1,14 @@
 """Single-GLM dialogue edit sessions. Persist accepted drafts, evidence and decision receipts."""
 
 from pathlib import Path
+
 from action_io import compact, run_lock
-from cue_timeline import casting, menu, stage, compile_plan, source_window
 from cue_preview import cue_board, extract, review_media, source_overview
-from media_tools import read, save, render, sha, inspect, subrows
-from omni_story.agent.tool_contract import parse_call, call_receipts
+from cue_timeline import casting, compile_plan, menu, source_window, stage
+from media_tools import inspect, read, render, save, sha, subrows
 from request_budget import BudgetExceeded
+
+from omni_story.agent.tool_contract import call_receipts, parse_call
 
 
 def representative(lines):
@@ -30,7 +32,7 @@ def start_state():
 
 def execute_dialogue(root, gateway, group, target, dialogue):
     from audio_clock import check_clock
-    from experiment import DECISIONS, VISUAL_READS, TOKEN_CAP
+    from experiment import DECISIONS, TOKEN_CAP, VISUAL_READS
 
     folder = root / "runs" / (group + "-" + target)
     with run_lock(folder):
