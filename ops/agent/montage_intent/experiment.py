@@ -41,6 +41,9 @@ def observation(response):
     except ValueError:return {'status':'unstructured','observation':value[:650]}
 
 def execute(root,gateway,group,target,dialogue=None,*,replay=None):
+    if dialogue is not None and dialogue.grounded and group == 'G11' and replay is None:
+        from cue_edit_loop import execute_dialogue
+        return execute_dialogue(root, gateway, group, target, dialogue)
     with run_lock(root/'runs'/(group+'-'+target)):
         return run_edit(root,gateway,group,target,dialogue,replay=replay)
 
