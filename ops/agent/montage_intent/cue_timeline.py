@@ -55,14 +55,15 @@ def menu(sources, roles, current, source_slots, review_slots):
             fn(
                 "inspect_source",
                 "查看一段源视频；可在同一响应提出多笔独立查看。",
-                window["properties"],
+                {**window["properties"], "question": {"type": "string"}},
+                optional=("question",),
             )
         )
     if current and review_slots:
         tools.append(
             fn(
                 "watch_cues",
-                "带声补看成片的指定句号；返回区间及源映射。",
+                "带声补看成片句号。一次返回前4个有效编号，逐项列出待补看和越界项。",
                 {"cues": array({"type": "integer", "minimum": 1})},
             )
         )
@@ -82,6 +83,15 @@ def menu(sources, roles, current, source_slots, review_slots):
             )
         )
     return tools
+
+
+def source_window(args, sources):
+    source, start, end = args["source"], args["start"], args["end"]
+    if not 0 <= start < end <= sources[source]["frames"]:
+        raise ValueError(
+            f"{source} 需要 0 <= start < end <= {sources[source]['frames']}，收到 {start}..{end}"
+        )
+    return source, start, end
 
 
 def stage(plan, changes, roles, cue_roles, sources):

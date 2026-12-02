@@ -190,12 +190,24 @@ if __name__=='__main__':
     cli.add_argument('pool',type=Path)
     cli.add_argument('sources',nargs='+')
     cli.add_argument('--scene', default='', help='Optional reference scene description')
+    cli.add_argument('--reference-state', type=Path, help='GLM reference understanding with scenes and participants')
+    cli.add_argument('--reference', type=Path, help='Original video to verify an ambiguous single-speaker clock')
     cli.add_argument('--script',type=Path,required=True)
     cli.add_argument('--voice',type=Path,required=True)
     args=cli.parse_args()
+    if args.reference and not args.reference_state:
+        cli.error('--reference needs --reference-state')
     prepare(args.root,args.pool,args.script,args.voice,args.sources)
     gate=Gateway(args.root)
     def run(name):
-        return execute(args.root,gate,'G11',name,Dialogue(args.root,name=='after',args.scene))
+        dialogue=Dialogue(args.root,name=='after',args.scene)
+        if dialogue.grounded and args.reference_state:
+            from dialogue_reference_check import review_speakers
+            from experiment import DECISIONS,VISUAL_READS,TOKEN_CAP
+            context=read(args.reference_state)
+            dialogue.scenes=context['scenes']
+            gate.set_budget('cue-',DECISIONS+VISUAL_READS+2,TOKEN_CAP)
+            dialogue.lines=review_speakers(args.root,args.reference,context,gate)
+        return execute(args.root,gate,'G11',name,dialogue)
     with ThreadPoolExecutor(2) as executor:
         list(executor.map(run,['before','after']))

@@ -2,9 +2,9 @@
 
 from pathlib import Path
 from action_io import compact, run_lock
-from cue_timeline import casting, menu, stage, compile_plan
+from cue_timeline import casting, menu, stage, compile_plan, source_window
 from cue_preview import cue_board, extract, review_media, source_overview
-from media_tools import read, save, render, sha, inspect
+from media_tools import read, save, render, sha, inspect, subrows
 from omni_story.agent.tool_contract import parse_call, call_receipts
 from request_budget import BudgetExceeded
 
@@ -202,6 +202,8 @@ def execute_dialogue(root, gateway, group, target, dialogue):
                         )
                     single = {**choice, "message": {**msg, "tool_calls": [c]}}
                     name, args = parse_call(single, tools)
+                    if name == "inspect_source":
+                        k, lo, hi = source_window(args, sources)
                     pending = state["pending_evidence"]
                     if name in {"inspect_source", "watch_cues"} and len(pending) >= min(
                         free, 2
@@ -216,11 +218,6 @@ def execute_dialogue(root, gateway, group, target, dialogue):
                         )
                         continue
                     if name == "inspect_source":
-                        k, lo, hi = args["source"], args["start"], args["end"]
-                        if not 0 <= lo < hi <= sources[k]["frames"]:
-                            raise ValueError(
-                                f"{k} 需要 0 <= start < end <= {sources[k]['frames']}"
-                            )
                         if (
                             sum(ev["kind"] == "source" for ev in pending)
                             >= source_slots
@@ -243,6 +240,8 @@ def execute_dialogue(root, gateway, group, target, dialogue):
                                 ),
                                 "sha": sha(view),
                             }
+                            if args.get("question"):
+                                result["question"] = args["question"]
                             state["attachments"].append(str(view))
                             state["pending_evidence"].append(result)
                     elif name == "edit_dialogue":
@@ -305,6 +304,8 @@ def execute_dialogue(root, gateway, group, target, dialogue):
                                 view, receipt = review_media(
                                     movie, lines, ids, dst / "review"
                                 )
+                                for w in receipt["windows"]:
+                                    w["sources"] = subrows(cuts, *w["out"])
                                 sheet = dst / "per-cue.jpg"
                                 sample_frames = cue_board(movie, lines, sheet)
                                 receipt.update(
@@ -316,20 +317,29 @@ def execute_dialogue(root, gateway, group, target, dialogue):
                                 state["attachments"] = [str(view), str(sheet)]
                                 state["pending_evidence"] = [receipt]
                     elif name == "watch_cues":
-                        ids = list(dict.fromkeys(args["cues"]))
-                        if (
-                            not ids
-                            or len(ids) > 4
-                            or any(not 1 <= i <= len(lines) for i in ids)
-                        ):
+                        requested = list(dict.fromkeys(args["cues"]))
+                        valid = [i for i in requested if 1 <= i <= len(lines)]
+                        ids = valid[:4]
+                        if not ids:
                             raise ValueError(
-                                f"请给1至4个有效句号，合法编号1..{len(lines)}"
+                                f"没有可看的有效句号，范围1..{len(lines)}，收到{requested}"
                             )
                         movie = folder / f"v{state['revision']}" / "film.mp4"
                         view, result = review_media(
                             movie, lines, ids, folder / f"watch-{n}-{index}"
                         )
-                        result.update(kind="review", version=state["revision"])
+                        active_cuts = read(movie.parent / "edit.json")["cuts"]
+                        for w in result["windows"]:
+                            w["sources"] = subrows(active_cuts, *w["out"])
+                        result.update(
+                            kind="review",
+                            version=state["revision"],
+                            requested_cues=requested,
+                            deferred_cues=valid[4:],
+                            invalid_cues=[
+                                i for i in requested if not 1 <= i <= len(lines)
+                            ],
+                        )
                         state["attachments"].append(str(view))
                         state["pending_evidence"].append(result)
                     elif name == "finish":
