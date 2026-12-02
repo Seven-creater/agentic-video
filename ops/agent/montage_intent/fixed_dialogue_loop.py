@@ -16,6 +16,7 @@ from action_io import (
     fn,
     interrupted_action,
     native_action,
+    review_scope,
     run_lock,
 )
 from fixed_dialogue_media import digest, excerpt, load_inputs, render
@@ -834,6 +835,7 @@ def _run(config, root, cursor, reserve):
                     limit=3200,
                     attempts=3,
                     pending=resume.get("pending"),
+                    review_target=review_scope(s),
                     history=resume.get(
                         "history", () if s["watch"] else s.get("feedback", ())
                     ),
@@ -876,6 +878,8 @@ def _run(config, root, cursor, reserve):
                     for c in msg["tool_calls"]
                 ],
             }
+            if msg.get("review_update"):
+                intent["review_update"] = msg["review_update"]
             save(intent_path, intent)
         cursor.update(
             phase="tool_execution",
@@ -884,6 +888,8 @@ def _run(config, root, cursor, reserve):
         )
         nxt = deepcopy(s)
         result = apply_action(root, nxt, i, snap, name, args)
+        if "review_update" in intent:
+            result["review_update"] = intent["review_update"]
         if name in ("watch_source", "watch_cut"):
             nxt["watch"]["read_calls"] = [{"step": step, "id": intent["call_id"]}]
         event = {

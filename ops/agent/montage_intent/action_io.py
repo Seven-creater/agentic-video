@@ -4,7 +4,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 import fcntl
 import json
-from omni_story.agent.tool_contract import Rejected, call_receipts, parse_call, parse_record
+from omni_story.agent.tool_contract import Rejected, call_receipts, parse_call, parse_record, validate
 from media_tools import read, save
 
 
@@ -99,6 +99,30 @@ def revise_cuts(draft, args, revision):
     return proposal
 
 
+def review_scope(state):
+    watch = state.get("watch") or {}
+    if watch.get("kind") == "cut":
+        return {"movie_sha": watch["movie_sha"], "revision": state["revision"],
+                "range": list(watch["range"])}
+
+
+def review_patch_tool(schema, revision):
+    fields = schema["function"]["parameters"]["properties"]
+    return fn("amend_review", "局部修改上一份未发表复看报告。选择需要更新的字段，未提交的沿用。时间坐标沿用原报告。",
+              {"revision": {"type": "integer", "const": revision},
+               "changes": {"type": "object", "properties": fields,
+                           "minProperties": 1, "additionalProperties": False}})
+
+
+def rejection_messages(msg, receipt):
+    # The raw proposal already appears in the native call history. Store the
+    # complete checkpoint locally without duplicating it in every repair turn.
+    public = {k: v for k, v in receipt.items() if k != "review_draft"}
+    if msg.get("tool_calls"):
+        return call_receipts(msg, public)
+    return [{"role": "user", "content": compact(public)}]
+
+
 class UnresolvedDraft(ValueError):
     def __init__(self, receipt, history):
         self.receipt, self.history = receipt, history
@@ -128,11 +152,7 @@ def interrupted_action(root, key, attempts=3):
         msg = choices[0]["message"]
         receipt = read(failure)
         history = list(read(location / "request.json").get("history", []))
-        history += (
-            call_receipts(msg, receipt)
-            if msg.get("tool_calls")
-            else [{"role": "user", "content": compact(receipt)}]
-        )
+        history += rejection_messages(msg, receipt)
         saved = {"pending": receipt, "history": history, "attempt": i + 1, "key": key}
     return saved
 
@@ -158,11 +178,16 @@ def native_action(
     text_only_repairs=False,
     grow_truncated_output=False,
     start_attempt=0,
+    review_target=None,
 ):
     history = list(history)
     retry_without_media = start_attempt > 0 and (pending or {}).get("next_media") == "reuse_text_observations"
     draft = (pending or {}).get("draft")
     revision = (pending or {}).get("draft_revision", 0)
+    review_schema = next((tool for tool in schemas if tool["function"]["name"] == "record_review"), None)
+    review = (pending or {}).get("review_draft")
+    if review and (not review_target or review["target"] != review_target or not review_schema):
+        raise ValueError("stale_review: 拒绝回执与当前复看目标不匹配")
     next_limit = limit
     if grow_truncated_output and ((pending or {}).get("finish_reason") == "length" or (pending or {}).get("output_truncated")):
         next_limit = min(8192, max(limit, (pending or {}).get("output_limit", limit) * 2))
@@ -170,6 +195,9 @@ def native_action(
         raise UnresolvedDraft(pending, history)
     for attempt in range(start_attempt, attempts):
         offered = list(schemas)
+        if review:
+            offered[offered.index(review_schema)] = review_patch_tool(review_schema, review["revision"])
+        update = None
         edit = next(
             (s for s in schemas if s["function"]["name"] == "submit_timeline"), None
         )
@@ -391,9 +419,21 @@ def native_action(
             if name in ("submit_timeline","assemble","assemble_on_audio"):
                 draft = deepcopy(args)
                 revision += 1
+            if review_target and review_schema and name in ("record_review", "amend_review"):
+                previous = review["report"] if review else {}
+                parent = review["revision"] if review else 0
+                if name == "amend_review":
+                    if not review or args["revision"] != parent:
+                        raise ValueError("stale_review: 草稿版本已改变")
+                    args = {**previous, **args["changes"]}
+                    validate(review_schema["function"]["parameters"], args)
+                    name = "record_review"
+                changed = [field for field in args if previous.get(field) != args[field]]
+                review = {"target": review_target, "revision": parent + bool(changed), "report": deepcopy(args)}
+                update = {"base": parent, "revision": review["revision"], "changed_fields": changed}
             if verify:
                 verify(name, args)
-            return name, args, msg
+            return name, args, {**msg, "review_update": update} if update else msg
         except (ValueError, KeyError, TypeError, AssertionError) as error:
             retry_without_media = text_only_repairs and (
                 isinstance(error, (Rejected, json.JSONDecodeError)) or str(error).startswith(("stale_draft", "not_offered:"))
@@ -409,6 +449,11 @@ def native_action(
                 "draft": draft,
                 "finish_reason": choice.get("finish_reason"),
             }
+            if review:
+                receipt["review_draft"] = review
+                receipt["review_revision"] = review["revision"]
+                if update:
+                    receipt["review_update"] = update
             if grow_truncated_output and choice.get("finish_reason") == "length":
                 usage = answer.get("usage", {})
                 receipt.update(
@@ -427,8 +472,5 @@ def native_action(
                 next_limit = min(8192, 2 * next_limit)
                 receipt["retry_hint"] = "动作未执行。完整提交一项工具，只填必需参数；可用已有草稿局部修正。"
             save(gateway.root / "ledger" / tag / "rejected.json", receipt)
-            if msg.get("tool_calls"):
-                history += call_receipts(msg, receipt)
-            else:
-                history += [{"role": "user", "content": compact(receipt)}]
+            history += rejection_messages(msg, receipt)
     raise UnresolvedDraft(receipt, history[-(len(msg.get("tool_calls") or []) + 1) :])

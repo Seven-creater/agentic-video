@@ -785,3 +785,50 @@ def test_truncated_parallel_reads_cannot_queue_partial_results(tmp_path):
         and rec["failure_kind"] == "generation_truncated"
         and rec["reasoning_tokens"] == 31
     )
+
+
+def test_review_repair_restores_rejected_fields_and_checks_version(tmp_path):
+    from action_io import UnresolvedDraft, interrupted_action, review_scope
+    from fixed_dialogue_loop import CHECK
+    from media_tools import save
+
+    s = state()
+    s.update(watch={"kind": "cut", "movie_sha": "movie-one", "range": [0, 50]}, pending=[[0, 50]])
+    report = dict(heard_and_seen="两人依次回话", audio_evidence="heard_media",
+                  quality="usable", findings=[dict(start_s=0, end_s=1, detail="转向待核实")])
+    plans = [("record_review", report),
+             ("amend_review", {"revision": 2, "changes": {"quality": "needs_work"}}),
+             ("amend_review", {"revision": 1, "changes": {"heard_and_seen": "改正后的观察", "quality": "needs_work"}})]
+    offered = []
+
+    def call(tag, engine, prompt, files, **kwargs):
+        name, args = plans[len(offered)]
+        offered.append([t["function"]["name"] for t in kwargs["tools"]])
+        msg = {"tool_calls": [{"id": tag, "type": "function",
+                              "function": {"name": name, "arguments": json.dumps(args)}}]}
+        answer = {"choices": [{"message": msg}]}
+        folder = tmp_path / "ledger" / tag
+        save(folder / "request.json", {"history": kwargs["history"]})
+        save(folder / "response.json", {"response": answer})
+        return answer
+
+    gateway = SimpleNamespace(root=tmp_path, call=call)
+    options = dict(verify=lambda n, a: read_action(n, a, s, I), review_target=review_scope(s))
+    with pytest.raises(UnresolvedDraft):
+        native_action(gateway, "report", "review", [CHECK], attempts=2, **options)
+    resume = interrupted_action(tmp_path, "report")
+    assert resume["pending"]["review_draft"]["report"] == report
+    assert resume["pending"]["review_revision"] == 1
+    assert "review_draft" not in json.loads(resume["history"][-1]["content"])
+    assert not s["review"]
+    kwargs = dict(start_attempt=resume["attempt"], pending=resume["pending"], history=resume["history"])
+    with pytest.raises(ValueError, match="stale_review"):
+        native_action(gateway, "report", "review", [CHECK], review_target={"revision": 2}, **kwargs)
+    name, args, msg = native_action(gateway, "report", "review", [CHECK], **options, **kwargs)
+    assert offered == [["record_review"], ["amend_review"], ["amend_review"]]
+    assert args == {**report, "quality": "needs_work", "heard_and_seen": "改正后的观察"}
+    assert msg["review_update"] == {"base": 1, "revision": 2, "changed_fields": ["heard_and_seen", "quality"]}
+    receipt = apply_action(tmp_path, s, I, SNAP, name, args)
+    assert receipt["recorded"] == "record_review"
+    assert s["review"][0]["heard_and_seen"] == args["heard_and_seen"]
+    assert s["pending"] == [[0, 30]]
