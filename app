@@ -1,1 +1,0 @@
-src/omni_story/app

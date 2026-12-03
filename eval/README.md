@@ -3,8 +3,8 @@
 ## 复核一条时间轴
 
 ```bash
-python eval/replay_dialogue.py /path/to/frozen-run
-python -m omni_story.evaluation.frozen_film \
+python -m eval.replay_dialogue /path/to/frozen-run
+python -m eval.frozen_film \
   --freeze runs/demo/freeze.json --reference-state runs/demo/reference-state.json \
   --out evaluation/anonymous-01
 ```

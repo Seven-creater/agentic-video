@@ -4,8 +4,8 @@ import argparse
 import json
 from pathlib import Path
 
-from omni_story.app.domain.timeline import casting, compile_plan
-from omni_story.app.infrastructure.media import read, sha
+from app.domain.timeline import casting, compile_plan
+from app.infrastructure.media import read, sha
 
 
 def replay(root):

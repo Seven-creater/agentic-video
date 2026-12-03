@@ -4,51 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omni-autonomous-screenplay"
-version = "0.1.0"
-description = "Reference-driven visual storytelling and editing from a movie library"
+version = "0.2.0"
+description = "A single-model editing agent for reference dialogue and an existing video library"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["jsonschema>=4.18,<5"]
+dependencies = ["jsonschema>=4.18,<5", "opencv-python-headless", "Pillow>=11", "numpy"]
 
 [project.optional-dependencies]
-dialogue = ["opencv-python-headless", "Pillow>=11", "numpy", "scipy>=1.10"]
 test = ["pytest>=7"]
-library = ["Pillow>=11", "faster-whisper>=1.2,<2", "av>=16,<17", "numpy", "scipy>=1.10"]
-subtitle-finish = ["opencv-python-headless", "numpy", "onnxruntime"]
-capture = ["playwright==1.64.0"]
 
 [project.scripts]
-omni-video-agent = "omni_story.app.presentation.cli:main"
-omni-server = "omni_story.library.server_cli:main"
-omni-hot-video = "omni_story.library.hot_pipeline:main"
-omni-audio = "omni_story.library.visual_audio:main"
-omni-recorded-edit = "omni_story.agent.recorded_edit:main"
-omni-selected-edit = "omni_story.library.selected_edit:main"
-omni-visual-library = "omni_story.library.visual_indexer:main"
-
-[tool.setuptools]
-package-dir = {"" = "src"}
+omni-video-agent = "app.__main__:main"
 
 [tool.setuptools.packages.find]
-where = ["src"]
-include = ["omni_story*"]
-
-[tool.setuptools.package-data]
-"omni_story.agent" = ["*.mjs"]
-"omni_story.library" = [
-    "*.mjs",
-    "craft_knowledge/*.md",
-    "craft_knowledge/catalogue.json",
-    "craft_knowledge/cards/*.md",
-    "resources/visual_story_finecut/*.md",
-    "resources/visual_story_finecut/references/*.md",
-    "resources/edit-selected-footage/SKILL.md",
-    "resources/edit-selected-footage/references/*.md",
-    "resources/original_rough_v1/*.json",
-    "resources/historical_selected_review_v1/*.json",
-    "resources/historical_selected_review_v1/*.txt",
-    "resources/visual_audio/*.md",
-]
+include = ["app", "app.*", "eval", "eval.*"]
+namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
