@@ -1,45 +1,55 @@
 # Agentic Video
 
-用参考视频的原声和对白时钟，从已有动画库挑选画面，剪成一条新的对白短片。一次制作由同一个模型完成参考理解、选材、组镜、复看和停止判断，可选 GLM 或 GPT-6 Luna。
+**让动画角色演一段已有的对白。** 给 Agent 一条参考视频、原声和动画素材库，它会读懂谁在和谁说话，从素材库挑出能接住这段问答的画面，再沿着原声剪辑、复看，导出 MP4。每条片由一个制作模型完成，可选 GLM 或 GPT-6 Luna。
 
-## 从哪里启动
+例如，复刻《粉色娇嫩》时，Agent 从动画里挑了坐在木桩上的铠甲角色和举册子的小兽，让它们分别扮演皇帝和齐妃。原声保留了从嫌衣服到嫌年龄的转折，剪辑要解决的是每次换人说话时，观众能否认出轮到了谁。
 
-安装 Python 3.10+、FFmpeg 和 FFprobe。在项目根目录运行：
+[快速开始](#快速开始) · [剪辑循环](#剪辑循环) · [模型与素材配置](app/README.md) · [完整评测](eval/README.md)
+
+## 与 ChatCut 的实跑对照
+
+双方使用同一 GLM、同一份参考理解和原声，从同一素材库独立选材。对照组使用 ChatCut 官方 **Recreate a Video** 工作流。下表取十条参考中双方最终都交付了成片的七条，以 ChatCut 为比较基准。
+
+| 指标 | Agentic Video 的表现 |
+| --- | --- |
+| 制作 token | **少 42.8%**，从收到参考理解计到成片冻结 |
+| 制作耗时 | **短 40.2%**，按同一批作品逐片计时再求和 |
+| 素材适配 | **平均盲评分高 13.6%**，Qwen 看静音原片，判断所选人物和场景能否演这段戏 |
+
+**这七条里，100% 的作品都同时少用 token、耗时更短。** 全部启动任务的出片率、画面组织评分，以及每条片的核对数据，见[评测口径与完整结果](eval/README.md#glm-全库出片配对)。
+
+## 快速开始
+
+在仓库根目录安装。环境需要 Python 3.10+、FFmpeg 和 FFprobe。
 
 ```bash
 python -m pip install .
-python -m app produce --help
-python -m app produce --provider glm \
+omni-video-agent produce --help
+```
+
+配置制作模型后，准备参考视频、与原声绑定的逐句时钟，以及全库素材目录，运行一次完整制作。[模型配置与输入格式](app/README.md)
+
+```bash
+omni-video-agent produce --provider glm \
   --reference-video reference.mp4 --clock clock.json \
   --catalog catalog.json --audio original.m4a --run runs/demo
 ```
 
-安装后的 `omni-video-agent produce` 是同一入口。运行结束看 `runs/demo/freeze.json`，其中有成片路径、指纹或选材报缺状态。重复使用相同输入和运行目录可续跑。[模型配置、输入格式与故障恢复](app/README.md)
-
-## 顺着一条视频读代码
-
-| 步骤 | 打开哪个文件 | 它做什么 |
-| --- | --- | --- |
-| 1. 启动 | [app/__main__.py](app/__main__.py) → [app/pipeline.py](app/pipeline.py) | 解析参数，绑定参考、原声、素材及模型，接起各步 |
-| 2. 理解参考，挑素材 | [app/selection.py](app/selection.py) | `read_reference` 提取分场、人物、对白与转折；`pick` 让模型读取全库文字候选，再选连续的原片区间 |
-| 3. 决定怎么剪 | [app/editor.py](app/editor.py) → [app/tools/](app/tools/) | 模型选择看原片、调整对白画面、复看指定台词或交付，每笔工具调用收到独立回执 |
-| 4. 渲染并冻结 | [app/domain/timeline.py](app/domain/timeline.py) → [app/infrastructure/media.py](app/infrastructure/media.py) | 将模型选的窗口编成逐句剪表，按源帧渲染，核对原声音轨和总帧数 |
-| 5. 冻结后评测 | [eval/](eval/) | 独立评估选材、画面组织和剧情表达，也可离线回放已交付的剪表 |
-
-`--reference-state` 可直接复用已冻结的参考理解；用一个或多个 `--source-clip` 代替 `--catalog`，可单测固定素材上的剪辑能力。两种入口都走同一个剪辑循环。
-
-## 验证与历史
+打开 `runs/demo/freeze.json`，其中的 `film` 指向可播放的 MP4；全库选材没有交付可用片段时，`status` 为 `source_gap`。重跑同一条命令可恢复会话。要先在本机试通流程，可以运行下面的测试，它会生成小段视频和原声，用固定模型响应驱动真实 FFmpeg 出片。
 
 ```bash
 python -m pip install '.[test]'
-python -m pytest -q
+python -m pytest -q tests/test_production.py
 ```
 
-[端到端测试](tests/test_production.py) 会在本机生成视频和原声，用固定模型回执跑通制作、冻结与独立评测。十条实际视频的历史成绩单独记录在 [评测结果](eval/README.md)。
+## 剪辑循环
 
-旧实验、知识卡、批处理脚本及旧版命令保存在完整标签 [archive/layered-main-119557a](https://github.com/Seven-creater/agentic-video/tree/archive/layered-main-119557a)。需要运行旧版时，可用独立工作区检出：
+| 模型要决定什么 | 工具执行后会得到什么 |
+| --- | --- |
+| 哪一段素材值得用 | 全库选材返回连续源片区间、人物对应和待核实之处。`inspect_source` 可取回指定源帧区间的画面。 |
+| 一句对白该切给谁 | `edit_dialogue` 按角色或句号调整剪表。程序校验源帧边界和原声时钟，把已执行的修改或具体错误写回对应的调用 ID。 |
+| 这版能不能交付 | `watch_cues` 返回指定台词附近的成片及对应帧号。模型可以局部改剪，也可以用 `finish` 交付并注明仍有疑问的句子。 |
 
-```bash
-git fetch origin --tags
-git worktree add --detach ../agentic-video-119557a archive/layered-main-119557a
-```
+每一轮都保存剪辑版本、已看到的证据和工具回执。要追查一句话为什么切错了人，可以沿着该句的成片区间回到源帧，再看当轮模型实际收到了什么。Qwen 仅在成片冻结后独立评测。[运行记录说明](app/README.md#查一条运行)
+
+读源码可从 [启动入口](app/__main__.py) 进入 [制作编排](app/pipeline.py)，再看 [参考理解与选材](app/selection.py)、[剪辑决策](app/editor.py) 和 [时间轴编译](app/domain/timeline.py)。早期实验和旧版命令保存在[历史版本](https://github.com/Seven-creater/agentic-video/tree/archive/layered-main-119557a)。
